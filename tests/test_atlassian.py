@@ -5981,6 +5981,25 @@ def test_confluence_single_space_get(client, admin_h):
         }, sent
 
 
+def test_confluence_echoes_a_surrogate_escape_as_one_replacement_character(client, admin_h):
+    """A UTF-8 surrogate escape in the path is echoed with one U+FFFD for its three bytes, as
+    Confluence Cloud echoes it."""
+    refused = {
+        "errors": [
+            {
+                "status": 400,
+                "code": "INVALID_REQUEST_PARAMETER",
+                "title": "Provided value {nope\ufffdx} for 'id' is not the correct type. "
+                "Expected type is long.",
+                "detail": None,
+            }
+        ]
+    }
+    for collection in ("pages", "spaces"):
+        r = client.get(f"/atlassian/wiki/api/v2/{collection}/nope%ED%A0%80x", headers=admin_h)
+        assert (r.status_code, r.json()) == (400, refused), collection
+
+
 def test_confluence_writes_a_character_past_the_bmp_as_surrogate_escapes(tmp_path):
     """Pins the bytes of Confluence's answers on the raw body, since ``.json()`` decodes both
     writings to one string."""

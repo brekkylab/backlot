@@ -1,0 +1,845 @@
+{
+  "slides.AddCommentReplyRequest": {
+    "commentId": "string",
+    "post": "slides.Post"
+  },
+  "slides.AddCommentReplyResponse": {
+    "post": "slides.Post"
+  },
+  "slides.AffineTransform": {
+    "scaleX": "number",
+    "scaleY": "number",
+    "shearX": "number",
+    "shearY": "number",
+    "translateX": "number",
+    "translateY": "number",
+    "unit": "string"
+  },
+  "slides.AutoText": {
+    "content": "string",
+    "style": "slides.TextStyle",
+    "type": "string"
+  },
+  "slides.Autofit": {
+    "autofitType": "string",
+    "fontScale": "number",
+    "lineSpacingReduction": "number"
+  },
+  "slides.BatchUpdatePresentationRequest": {
+    "requests": "[slides.Request]",
+    "writeControl": "slides.WriteControl"
+  },
+  "slides.BatchUpdatePresentationResponse": {
+    "commentUpdateState": "string",
+    "presentationId": "string",
+    "replies": "[slides.Response]",
+    "writeControl": "slides.WriteControl"
+  },
+  "slides.Bullet": {
+    "bulletStyle": "slides.TextStyle",
+    "glyph": "string",
+    "listId": "string",
+    "nestingLevel": "integer"
+  },
+  "slides.ColorScheme": {
+    "colors": "[slides.ThemeColorPair]"
+  },
+  "slides.ColorStop": {
+    "alpha": "number",
+    "color": "slides.OpaqueColor",
+    "position": "number"
+  },
+  "slides.CommentAnchor": {
+    "anchorId": "string",
+    "objectAnchors": "[slides.ObjectAnchor]"
+  },
+  "slides.CommentThread": {
+    "anchorId": "string",
+    "commentId": "string",
+    "headPost": "slides.Post",
+    "plainTextQuote": "string",
+    "replies": "[slides.Post]",
+    "status": "string"
+  },
+  "slides.CreateImageRequest": {
+    "elementProperties": "slides.PageElementProperties",
+    "objectId": "string",
+    "url": "string"
+  },
+  "slides.CreateImageResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateLineRequest": {
+    "category": "string",
+    "elementProperties": "slides.PageElementProperties",
+    "lineCategory": "string",
+    "objectId": "string"
+  },
+  "slides.CreateLineResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateParagraphBulletsRequest": {
+    "bulletPreset": "string",
+    "cellLocation": "slides.TableCellLocation",
+    "objectId": "string",
+    "textRange": "slides.Range"
+  },
+  "slides.CreateShapeRequest": {
+    "elementProperties": "slides.PageElementProperties",
+    "objectId": "string",
+    "shapeType": "string"
+  },
+  "slides.CreateShapeResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateSheetsChartRequest": {
+    "chartId": "integer",
+    "elementProperties": "slides.PageElementProperties",
+    "linkingMode": "string",
+    "objectId": "string",
+    "spreadsheetId": "string"
+  },
+  "slides.CreateSheetsChartResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateSlideRequest": {
+    "insertionIndex": "integer",
+    "objectId": "string",
+    "placeholderIdMappings": "[slides.LayoutPlaceholderIdMapping]",
+    "slideLayoutReference": "slides.LayoutReference"
+  },
+  "slides.CreateSlideResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateTableRequest": {
+    "columns": "integer",
+    "elementProperties": "slides.PageElementProperties",
+    "objectId": "string",
+    "rows": "integer"
+  },
+  "slides.CreateTableResponse": {
+    "objectId": "string"
+  },
+  "slides.CreateVideoRequest": {
+    "elementProperties": "slides.PageElementProperties",
+    "id": "string",
+    "objectId": "string",
+    "source": "string"
+  },
+  "slides.CreateVideoResponse": {
+    "objectId": "string"
+  },
+  "slides.CropProperties": {
+    "angle": "number",
+    "bottomOffset": "number",
+    "leftOffset": "number",
+    "rightOffset": "number",
+    "topOffset": "number"
+  },
+  "slides.DeleteCommentReplyRequest": {
+    "commentId": "string",
+    "postId": "string"
+  },
+  "slides.DeleteCommentRequest": {
+    "commentId": "string"
+  },
+  "slides.DeleteObjectRequest": {
+    "objectId": "string"
+  },
+  "slides.DeleteParagraphBulletsRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "objectId": "string",
+    "textRange": "slides.Range"
+  },
+  "slides.DeleteTableColumnRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "tableObjectId": "string"
+  },
+  "slides.DeleteTableRowRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "tableObjectId": "string"
+  },
+  "slides.DeleteTextRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "objectId": "string",
+    "textRange": "slides.Range"
+  },
+  "slides.Dimension": {
+    "magnitude": "number",
+    "unit": "string"
+  },
+  "slides.DuplicateObjectRequest": {
+    "objectId": "string",
+    "objectIds": "object"
+  },
+  "slides.DuplicateObjectResponse": {
+    "objectId": "string"
+  },
+  "slides.Group": {
+    "children": "[slides.PageElement]"
+  },
+  "slides.GroupObjectsRequest": {
+    "childrenObjectIds": "array",
+    "groupObjectId": "string"
+  },
+  "slides.GroupObjectsResponse": {
+    "objectId": "string"
+  },
+  "slides.Image": {
+    "contentUrl": "string",
+    "imageProperties": "slides.ImageProperties",
+    "placeholder": "slides.Placeholder",
+    "sourceUrl": "string"
+  },
+  "slides.ImageProperties": {
+    "brightness": "number",
+    "contrast": "number",
+    "cropProperties": "slides.CropProperties",
+    "link": "slides.Link",
+    "outline": "slides.Outline",
+    "recolor": "slides.Recolor",
+    "shadow": "slides.Shadow",
+    "transparency": "number"
+  },
+  "slides.InsertCommentRequest": {
+    "assigneeEmailAddress": "string",
+    "content": "string",
+    "objectId": "string",
+    "shapeTextAnchor": "slides.ShapeTextAnchor",
+    "tableAnchor": "slides.TableAnchor",
+    "tableCellTextAnchor": "slides.TableCellTextAnchor"
+  },
+  "slides.InsertCommentResponse": {
+    "commentThread": "slides.CommentThread"
+  },
+  "slides.InsertTableColumnsRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "insertRight": "boolean",
+    "number": "integer",
+    "tableObjectId": "string"
+  },
+  "slides.InsertTableRowsRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "insertBelow": "boolean",
+    "number": "integer",
+    "tableObjectId": "string"
+  },
+  "slides.InsertTextRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "insertionIndex": "integer",
+    "objectId": "string",
+    "text": "string"
+  },
+  "slides.LayoutPlaceholderIdMapping": {
+    "layoutPlaceholder": "slides.Placeholder",
+    "layoutPlaceholderObjectId": "string",
+    "objectId": "string"
+  },
+  "slides.LayoutProperties": {
+    "displayName": "string",
+    "masterObjectId": "string",
+    "name": "string"
+  },
+  "slides.LayoutReference": {
+    "layoutId": "string",
+    "predefinedLayout": "string"
+  },
+  "slides.Line": {
+    "lineCategory": "string",
+    "lineProperties": "slides.LineProperties",
+    "lineType": "string"
+  },
+  "slides.LineConnection": {
+    "connectedObjectId": "string",
+    "connectionSiteIndex": "integer"
+  },
+  "slides.LineFill": {
+    "solidFill": "slides.SolidFill"
+  },
+  "slides.LineProperties": {
+    "dashStyle": "string",
+    "endArrow": "string",
+    "endConnection": "slides.LineConnection",
+    "lineFill": "slides.LineFill",
+    "link": "slides.Link",
+    "startArrow": "string",
+    "startConnection": "slides.LineConnection",
+    "weight": "slides.Dimension"
+  },
+  "slides.Link": {
+    "pageObjectId": "string",
+    "relativeLink": "string",
+    "slideIndex": "integer",
+    "url": "string"
+  },
+  "slides.List": {
+    "listId": "string",
+    "nestingLevel": "object"
+  },
+  "slides.MasterProperties": {
+    "displayName": "string"
+  },
+  "slides.MergeTableCellsRequest": {
+    "objectId": "string",
+    "tableRange": "slides.TableRange"
+  },
+  "slides.NestingLevel": {
+    "bulletStyle": "slides.TextStyle"
+  },
+  "slides.NotesProperties": {
+    "speakerNotesObjectId": "string"
+  },
+  "slides.ObjectAnchor": {
+    "objectId": "string",
+    "shapeTextAnchors": "slides.ShapeTextAnchors",
+    "tableCellAnchors": "slides.TableCellAnchors"
+  },
+  "slides.OpaqueColor": {
+    "rgbColor": "slides.RgbColor",
+    "themeColor": "string"
+  },
+  "slides.OptionalColor": {
+    "opaqueColor": "slides.OpaqueColor"
+  },
+  "slides.Outline": {
+    "dashStyle": "string",
+    "outlineFill": "slides.OutlineFill",
+    "propertyState": "string",
+    "weight": "slides.Dimension"
+  },
+  "slides.OutlineFill": {
+    "solidFill": "slides.SolidFill"
+  },
+  "slides.Page": {
+    "commentAnchors": "[slides.CommentAnchor]",
+    "comments": "[slides.CommentThread]",
+    "commentsViewMode": "string",
+    "layoutProperties": "slides.LayoutProperties",
+    "masterProperties": "slides.MasterProperties",
+    "notesProperties": "slides.NotesProperties",
+    "objectId": "string",
+    "pageElements": "[slides.PageElement]",
+    "pageProperties": "slides.PageProperties",
+    "pageType": "string",
+    "revisionId": "string",
+    "slideProperties": "slides.SlideProperties"
+  },
+  "slides.PageBackgroundFill": {
+    "propertyState": "string",
+    "solidFill": "slides.SolidFill",
+    "stretchedPictureFill": "slides.StretchedPictureFill"
+  },
+  "slides.PageElement": {
+    "description": "string",
+    "elementGroup": "slides.Group",
+    "image": "slides.Image",
+    "line": "slides.Line",
+    "objectId": "string",
+    "shape": "slides.Shape",
+    "sheetsChart": "slides.SheetsChart",
+    "size": "slides.Size",
+    "speakerSpotlight": "slides.SpeakerSpotlight",
+    "table": "slides.Table",
+    "title": "string",
+    "transform": "slides.AffineTransform",
+    "video": "slides.Video",
+    "wordArt": "slides.WordArt"
+  },
+  "slides.PageElementProperties": {
+    "pageObjectId": "string",
+    "size": "slides.Size",
+    "transform": "slides.AffineTransform"
+  },
+  "slides.PageProperties": {
+    "colorScheme": "slides.ColorScheme",
+    "pageBackgroundFill": "slides.PageBackgroundFill"
+  },
+  "slides.ParagraphMarker": {
+    "bullet": "slides.Bullet",
+    "style": "slides.ParagraphStyle"
+  },
+  "slides.ParagraphStyle": {
+    "alignment": "string",
+    "direction": "string",
+    "indentEnd": "slides.Dimension",
+    "indentFirstLine": "slides.Dimension",
+    "indentStart": "slides.Dimension",
+    "lineSpacing": "number",
+    "spaceAbove": "slides.Dimension",
+    "spaceBelow": "slides.Dimension",
+    "spacingMode": "string"
+  },
+  "slides.Placeholder": {
+    "index": "integer",
+    "parentObjectId": "string",
+    "type": "string"
+  },
+  "slides.Post": {
+    "assigneeEmail": "string",
+    "author": "slides.PostAuthor",
+    "commentAction": "string",
+    "content": "string",
+    "contentHtml": "string",
+    "createTime": "string",
+    "deleted": "boolean",
+    "fromCopiedPresentation": "boolean",
+    "fromImportedPresentation": "boolean",
+    "postId": "string",
+    "updateTime": "string"
+  },
+  "slides.PostAuthor": {
+    "anonymous": "boolean",
+    "displayName": "string",
+    "me": "boolean",
+    "user": "string"
+  },
+  "slides.Presentation": {
+    "comments": "[slides.CommentThread]",
+    "commentsViewMode": "string",
+    "layouts": "[slides.Page]",
+    "locale": "string",
+    "masters": "[slides.Page]",
+    "notesMaster": "slides.Page",
+    "pageSize": "slides.Size",
+    "presentationId": "string",
+    "revisionId": "string",
+    "slides": "[slides.Page]",
+    "title": "string"
+  },
+  "slides.Range": {
+    "endIndex": "integer",
+    "startIndex": "integer",
+    "type": "string"
+  },
+  "slides.Recolor": {
+    "name": "string",
+    "recolorStops": "[slides.ColorStop]"
+  },
+  "slides.RefreshSheetsChartRequest": {
+    "objectId": "string"
+  },
+  "slides.ReplaceAllShapesWithImageRequest": {
+    "containsText": "slides.SubstringMatchCriteria",
+    "imageReplaceMethod": "string",
+    "imageUrl": "string",
+    "pageObjectIds": "array",
+    "replaceMethod": "string"
+  },
+  "slides.ReplaceAllShapesWithImageResponse": {
+    "occurrencesChanged": "integer"
+  },
+  "slides.ReplaceAllShapesWithSheetsChartRequest": {
+    "chartId": "integer",
+    "containsText": "slides.SubstringMatchCriteria",
+    "linkingMode": "string",
+    "pageObjectIds": "array",
+    "spreadsheetId": "string"
+  },
+  "slides.ReplaceAllShapesWithSheetsChartResponse": {
+    "occurrencesChanged": "integer"
+  },
+  "slides.ReplaceAllTextRequest": {
+    "containsText": "slides.SubstringMatchCriteria",
+    "pageObjectIds": "array",
+    "replaceText": "string"
+  },
+  "slides.ReplaceAllTextResponse": {
+    "occurrencesChanged": "integer"
+  },
+  "slides.ReplaceImageRequest": {
+    "imageObjectId": "string",
+    "imageReplaceMethod": "string",
+    "url": "string"
+  },
+  "slides.Request": {
+    "addCommentReply": "slides.AddCommentReplyRequest",
+    "createImage": "slides.CreateImageRequest",
+    "createLine": "slides.CreateLineRequest",
+    "createParagraphBullets": "slides.CreateParagraphBulletsRequest",
+    "createShape": "slides.CreateShapeRequest",
+    "createSheetsChart": "slides.CreateSheetsChartRequest",
+    "createSlide": "slides.CreateSlideRequest",
+    "createTable": "slides.CreateTableRequest",
+    "createVideo": "slides.CreateVideoRequest",
+    "deleteComment": "slides.DeleteCommentRequest",
+    "deleteCommentReply": "slides.DeleteCommentReplyRequest",
+    "deleteObject": "slides.DeleteObjectRequest",
+    "deleteParagraphBullets": "slides.DeleteParagraphBulletsRequest",
+    "deleteTableColumn": "slides.DeleteTableColumnRequest",
+    "deleteTableRow": "slides.DeleteTableRowRequest",
+    "deleteText": "slides.DeleteTextRequest",
+    "duplicateObject": "slides.DuplicateObjectRequest",
+    "groupObjects": "slides.GroupObjectsRequest",
+    "insertComment": "slides.InsertCommentRequest",
+    "insertTableColumns": "slides.InsertTableColumnsRequest",
+    "insertTableRows": "slides.InsertTableRowsRequest",
+    "insertText": "slides.InsertTextRequest",
+    "mergeTableCells": "slides.MergeTableCellsRequest",
+    "refreshSheetsChart": "slides.RefreshSheetsChartRequest",
+    "replaceAllShapesWithImage": "slides.ReplaceAllShapesWithImageRequest",
+    "replaceAllShapesWithSheetsChart": "slides.ReplaceAllShapesWithSheetsChartRequest",
+    "replaceAllText": "slides.ReplaceAllTextRequest",
+    "replaceImage": "slides.ReplaceImageRequest",
+    "rerouteLine": "slides.RerouteLineRequest",
+    "ungroupObjects": "slides.UngroupObjectsRequest",
+    "unmergeTableCells": "slides.UnmergeTableCellsRequest",
+    "updateCommentPost": "slides.UpdateCommentPostRequest",
+    "updateImageProperties": "slides.UpdateImagePropertiesRequest",
+    "updateLineCategory": "slides.UpdateLineCategoryRequest",
+    "updateLineProperties": "slides.UpdateLinePropertiesRequest",
+    "updatePageElementAltText": "slides.UpdatePageElementAltTextRequest",
+    "updatePageElementTransform": "slides.UpdatePageElementTransformRequest",
+    "updatePageElementsZOrder": "slides.UpdatePageElementsZOrderRequest",
+    "updatePageProperties": "slides.UpdatePagePropertiesRequest",
+    "updateParagraphStyle": "slides.UpdateParagraphStyleRequest",
+    "updateShapeProperties": "slides.UpdateShapePropertiesRequest",
+    "updateSlideProperties": "slides.UpdateSlidePropertiesRequest",
+    "updateSlidesPosition": "slides.UpdateSlidesPositionRequest",
+    "updateTableBorderProperties": "slides.UpdateTableBorderPropertiesRequest",
+    "updateTableCellProperties": "slides.UpdateTableCellPropertiesRequest",
+    "updateTableColumnProperties": "slides.UpdateTableColumnPropertiesRequest",
+    "updateTableRowProperties": "slides.UpdateTableRowPropertiesRequest",
+    "updateTextStyle": "slides.UpdateTextStyleRequest",
+    "updateVideoProperties": "slides.UpdateVideoPropertiesRequest"
+  },
+  "slides.RerouteLineRequest": {
+    "objectId": "string"
+  },
+  "slides.Response": {
+    "addCommentReply": "slides.AddCommentReplyResponse",
+    "createImage": "slides.CreateImageResponse",
+    "createLine": "slides.CreateLineResponse",
+    "createShape": "slides.CreateShapeResponse",
+    "createSheetsChart": "slides.CreateSheetsChartResponse",
+    "createSlide": "slides.CreateSlideResponse",
+    "createTable": "slides.CreateTableResponse",
+    "createVideo": "slides.CreateVideoResponse",
+    "duplicateObject": "slides.DuplicateObjectResponse",
+    "groupObjects": "slides.GroupObjectsResponse",
+    "insertComment": "slides.InsertCommentResponse",
+    "replaceAllShapesWithImage": "slides.ReplaceAllShapesWithImageResponse",
+    "replaceAllShapesWithSheetsChart": "slides.ReplaceAllShapesWithSheetsChartResponse",
+    "replaceAllText": "slides.ReplaceAllTextResponse"
+  },
+  "slides.RgbColor": {
+    "blue": "number",
+    "green": "number",
+    "red": "number"
+  },
+  "slides.Shadow": {
+    "alignment": "string",
+    "alpha": "number",
+    "blurRadius": "slides.Dimension",
+    "color": "slides.OpaqueColor",
+    "propertyState": "string",
+    "rotateWithShape": "boolean",
+    "transform": "slides.AffineTransform",
+    "type": "string"
+  },
+  "slides.Shape": {
+    "placeholder": "slides.Placeholder",
+    "shapeProperties": "slides.ShapeProperties",
+    "shapeType": "string",
+    "text": "slides.TextContent"
+  },
+  "slides.ShapeBackgroundFill": {
+    "propertyState": "string",
+    "solidFill": "slides.SolidFill"
+  },
+  "slides.ShapeProperties": {
+    "autofit": "slides.Autofit",
+    "contentAlignment": "string",
+    "link": "slides.Link",
+    "outline": "slides.Outline",
+    "shadow": "slides.Shadow",
+    "shapeBackgroundFill": "slides.ShapeBackgroundFill"
+  },
+  "slides.ShapeTextAnchor": {
+    "objectId": "string",
+    "textRange": "slides.Range"
+  },
+  "slides.ShapeTextAnchors": {
+    "ranges": "[slides.TextRange]"
+  },
+  "slides.SheetsChart": {
+    "chartId": "integer",
+    "contentUrl": "string",
+    "sheetsChartProperties": "slides.SheetsChartProperties",
+    "spreadsheetId": "string"
+  },
+  "slides.SheetsChartProperties": {
+    "chartImageProperties": "slides.ImageProperties"
+  },
+  "slides.Size": {
+    "height": "slides.Dimension",
+    "width": "slides.Dimension"
+  },
+  "slides.SlideProperties": {
+    "isSkipped": "boolean",
+    "layoutObjectId": "string",
+    "masterObjectId": "string",
+    "notesPage": "slides.Page"
+  },
+  "slides.SolidFill": {
+    "alpha": "number",
+    "color": "slides.OpaqueColor"
+  },
+  "slides.SpeakerSpotlight": {
+    "speakerSpotlightProperties": "slides.SpeakerSpotlightProperties"
+  },
+  "slides.SpeakerSpotlightProperties": {
+    "outline": "slides.Outline",
+    "shadow": "slides.Shadow"
+  },
+  "slides.StretchedPictureFill": {
+    "contentUrl": "string",
+    "size": "slides.Size"
+  },
+  "slides.SubstringMatchCriteria": {
+    "matchCase": "boolean",
+    "searchByRegex": "boolean",
+    "text": "string"
+  },
+  "slides.Table": {
+    "columns": "integer",
+    "horizontalBorderRows": "[slides.TableBorderRow]",
+    "rows": "integer",
+    "tableColumns": "[slides.TableColumnProperties]",
+    "tableRows": "[slides.TableRow]",
+    "verticalBorderRows": "[slides.TableBorderRow]"
+  },
+  "slides.TableAnchor": {
+    "objectId": "string",
+    "tableRange": "slides.TableRange"
+  },
+  "slides.TableBorderCell": {
+    "location": "slides.TableCellLocation",
+    "tableBorderProperties": "slides.TableBorderProperties"
+  },
+  "slides.TableBorderFill": {
+    "solidFill": "slides.SolidFill"
+  },
+  "slides.TableBorderProperties": {
+    "dashStyle": "string",
+    "tableBorderFill": "slides.TableBorderFill",
+    "weight": "slides.Dimension"
+  },
+  "slides.TableBorderRow": {
+    "tableBorderCells": "[slides.TableBorderCell]"
+  },
+  "slides.TableCell": {
+    "columnSpan": "integer",
+    "location": "slides.TableCellLocation",
+    "rowSpan": "integer",
+    "tableCellProperties": "slides.TableCellProperties",
+    "text": "slides.TextContent"
+  },
+  "slides.TableCellAnchors": {
+    "cellRanges": "[slides.TableCellTextRanges]"
+  },
+  "slides.TableCellBackgroundFill": {
+    "propertyState": "string",
+    "solidFill": "slides.SolidFill"
+  },
+  "slides.TableCellLocation": {
+    "columnIndex": "integer",
+    "rowIndex": "integer"
+  },
+  "slides.TableCellProperties": {
+    "contentAlignment": "string",
+    "tableCellBackgroundFill": "slides.TableCellBackgroundFill"
+  },
+  "slides.TableCellTextAnchor": {
+    "cellLocation": "slides.TableCellLocation",
+    "objectId": "string",
+    "textRange": "slides.Range"
+  },
+  "slides.TableCellTextRanges": {
+    "cellLocation": "slides.TableCellLocation",
+    "ranges": "[slides.TextRange]"
+  },
+  "slides.TableColumnProperties": {
+    "columnWidth": "slides.Dimension"
+  },
+  "slides.TableRange": {
+    "columnSpan": "integer",
+    "location": "slides.TableCellLocation",
+    "rowSpan": "integer"
+  },
+  "slides.TableRow": {
+    "rowHeight": "slides.Dimension",
+    "tableCells": "[slides.TableCell]",
+    "tableRowProperties": "slides.TableRowProperties"
+  },
+  "slides.TableRowProperties": {
+    "minRowHeight": "slides.Dimension"
+  },
+  "slides.TextContent": {
+    "lists": "object",
+    "textElements": "[slides.TextElement]"
+  },
+  "slides.TextElement": {
+    "autoText": "slides.AutoText",
+    "endIndex": "integer",
+    "paragraphMarker": "slides.ParagraphMarker",
+    "startIndex": "integer",
+    "textRun": "slides.TextRun"
+  },
+  "slides.TextRange": {
+    "endIndex": "integer",
+    "startIndex": "integer"
+  },
+  "slides.TextRun": {
+    "content": "string",
+    "style": "slides.TextStyle"
+  },
+  "slides.TextStyle": {
+    "backgroundColor": "slides.OptionalColor",
+    "baselineOffset": "string",
+    "bold": "boolean",
+    "fontFamily": "string",
+    "fontSize": "slides.Dimension",
+    "foregroundColor": "slides.OptionalColor",
+    "italic": "boolean",
+    "link": "slides.Link",
+    "smallCaps": "boolean",
+    "strikethrough": "boolean",
+    "underline": "boolean",
+    "weightedFontFamily": "slides.WeightedFontFamily"
+  },
+  "slides.ThemeColorPair": {
+    "color": "slides.RgbColor",
+    "type": "string"
+  },
+  "slides.Thumbnail": {
+    "contentUrl": "string",
+    "height": "integer",
+    "width": "integer"
+  },
+  "slides.UngroupObjectsRequest": {
+    "objectIds": "array"
+  },
+  "slides.UnmergeTableCellsRequest": {
+    "objectId": "string",
+    "tableRange": "slides.TableRange"
+  },
+  "slides.UpdateCommentPostRequest": {
+    "commentId": "string",
+    "content": "string",
+    "postId": "string"
+  },
+  "slides.UpdateImagePropertiesRequest": {
+    "fields": "string",
+    "imageProperties": "slides.ImageProperties",
+    "objectId": "string"
+  },
+  "slides.UpdateLineCategoryRequest": {
+    "lineCategory": "string",
+    "objectId": "string"
+  },
+  "slides.UpdateLinePropertiesRequest": {
+    "fields": "string",
+    "lineProperties": "slides.LineProperties",
+    "objectId": "string"
+  },
+  "slides.UpdatePageElementAltTextRequest": {
+    "description": "string",
+    "objectId": "string",
+    "title": "string"
+  },
+  "slides.UpdatePageElementTransformRequest": {
+    "applyMode": "string",
+    "objectId": "string",
+    "transform": "slides.AffineTransform"
+  },
+  "slides.UpdatePageElementsZOrderRequest": {
+    "operation": "string",
+    "pageElementObjectIds": "array"
+  },
+  "slides.UpdatePagePropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "pageProperties": "slides.PageProperties"
+  },
+  "slides.UpdateParagraphStyleRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "fields": "string",
+    "objectId": "string",
+    "style": "slides.ParagraphStyle",
+    "textRange": "slides.Range"
+  },
+  "slides.UpdateShapePropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "shapeProperties": "slides.ShapeProperties"
+  },
+  "slides.UpdateSlidePropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "slideProperties": "slides.SlideProperties"
+  },
+  "slides.UpdateSlidesPositionRequest": {
+    "insertionIndex": "integer",
+    "slideObjectIds": "array"
+  },
+  "slides.UpdateTableBorderPropertiesRequest": {
+    "borderPosition": "string",
+    "fields": "string",
+    "objectId": "string",
+    "tableBorderProperties": "slides.TableBorderProperties",
+    "tableRange": "slides.TableRange"
+  },
+  "slides.UpdateTableCellPropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "tableCellProperties": "slides.TableCellProperties",
+    "tableRange": "slides.TableRange"
+  },
+  "slides.UpdateTableColumnPropertiesRequest": {
+    "columnIndices": "array",
+    "fields": "string",
+    "objectId": "string",
+    "tableColumnProperties": "slides.TableColumnProperties"
+  },
+  "slides.UpdateTableRowPropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "rowIndices": "array",
+    "tableRowProperties": "slides.TableRowProperties"
+  },
+  "slides.UpdateTextStyleRequest": {
+    "cellLocation": "slides.TableCellLocation",
+    "fields": "string",
+    "objectId": "string",
+    "style": "slides.TextStyle",
+    "textRange": "slides.Range"
+  },
+  "slides.UpdateVideoPropertiesRequest": {
+    "fields": "string",
+    "objectId": "string",
+    "videoProperties": "slides.VideoProperties"
+  },
+  "slides.Video": {
+    "id": "string",
+    "source": "string",
+    "url": "string",
+    "videoProperties": "slides.VideoProperties"
+  },
+  "slides.VideoProperties": {
+    "autoPlay": "boolean",
+    "end": "integer",
+    "mute": "boolean",
+    "outline": "slides.Outline",
+    "start": "integer"
+  },
+  "slides.WeightedFontFamily": {
+    "fontFamily": "string",
+    "weight": "integer"
+  },
+  "slides.WordArt": {
+    "renderedText": "string"
+  },
+  "slides.WriteControl": {
+    "requiredRevisionId": "string"
+  }
+}

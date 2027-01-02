@@ -98,14 +98,16 @@ class _Document:
                 cost += self.fragment(node.name.value)
             else:
                 on = node.type_condition
-                type_ = self.schema.type_map[on.name.value] if on else parent
+                # A root type added by `_with_roots` is absent from `schema.type_map` and can
+                # select only `__typename`, just as `root` above is `None` for it.
+                type_ = self.schema.type_map.get(on.name.value) if on else parent
                 cost += self.selected(type_, node.selection_set)
         return cost
 
     def fragment(self, name: str) -> float:
         if name not in self.read:
             definition = self.fragments[name]
-            type_ = self.schema.type_map[definition.type_condition.name.value]
+            type_ = self.schema.type_map.get(definition.type_condition.name.value)
             self.read[name] = self.selected(type_, definition.selection_set)
         return self.read[name]
 

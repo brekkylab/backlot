@@ -2160,6 +2160,21 @@ _LINEAR_BODIES = [
         id="a mutation of __typename",
     ),
     pytest.param(
+        b'{"query":"mutation { ... { __typename } }"}',
+        WithTheKey(b'{"data":{"__typename":"Mutation"}}\n', 200),
+        id="a mutation of __typename in an inline fragment with no type condition",
+    ),
+    pytest.param(
+        b'{"query":"mutation { ... on Mutation { __typename } }"}',
+        WithTheKey(b'{"data":{"__typename":"Mutation"}}\n', 200),
+        id="a mutation of __typename in an inline fragment",
+    ),
+    pytest.param(
+        b'{"query":"mutation M { ...F } fragment F on Mutation { __typename }"}',
+        WithTheKey(b'{"data":{"__typename":"Mutation"}}\n', 200),
+        id="a mutation of __typename in a fragment",
+    ),
+    pytest.param(
         b'{"query":"subscription S { __typename }"}',
         b'{"errors":[{"message":"Subscription \\"S\\" must not select an introspection top level field.","locations":[{"line":1,"column":18}],"extensions":{"http":{"status":400,"headers":{}},"code":"GRAPHQL_VALIDATION_FAILED","type":"graphql error","userError":true}}]}\n',
         id="a subscription of __typename",

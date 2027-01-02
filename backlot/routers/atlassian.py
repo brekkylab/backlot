@@ -1432,7 +1432,7 @@ async def jira_search(request: Request):
     else:
         projects = _project_from_jql(conn, jql, request)
         term = _text_from_jql(jql)
-        tests = _jql_tests(jql, caller, known)
+        tests = _jql_tests(jql, conn, caller, ids, known)
     if projects is not None and not projects:
         # the project clauses keep no project: strict 0 matches, not the unfiltered corpus.
         return {"issues": [], "isLast": True}
@@ -3081,11 +3081,120 @@ def _assignee_history_from_jql(
 
 
 #: What a value of each field is read as: a key of letters, digits and `_`, a `-` and a number, or
-#: a numeric id. A value of another shape leaves its clause unread.
+#: a numeric id. A value of another shape leaves its equality clause unread.
 _JQL_KEY_VALUE = re.compile(r"(?:[A-Za-z][A-Za-z0-9_]*-)?[0-9]+", re.ASCII)
 
 
-def _key_from_jql(jql: str):
+def _jql_key_issue(conn, value: str | None, ids):
+    """The issue a key value names: its key in any case, or its numeric id as spelled, or ``None``
+    when it names none the caller can read (``ids``). Unlike equality, a range or linkedIssues
+    operand is resolved to one issue rather than compared with the row's two names."""
+    if not isinstance(value, str) or not value:
+        return None
+    row = store.jira_by_key(conn, value.upper(), ids)
+    if row is None and value.isascii() and value.isdigit():
+        row = store.jira_by_numeric_id(conn, value, ids)
+    return row
+
+
+def _jql_key_position(key: str):
+    """An issue key's project prefix in lower case and its numeric suffix, ordered as an integer:
+    the length of the canonical digits first, then the digits themselves."""
+    prefix, _, number = str(key).rpartition("-")
+    digits = number.lstrip("0") or "0"
+    return prefix.lower(), (len(digits), digits)
+
+
+def _jql_link_ref_names(ref) -> set[str]:
+    """The names a linked issue reference carries: its key in lower case and its id as text."""
+    if not isinstance(ref, dict):
+        return set()
+    names = set()
+    key = ref.get("key")
+    if isinstance(key, str) and key:
+        names.add(key.lower())
+    issue_id = ref.get("id")
+    if isinstance(issue_id, (str, int)) and not isinstance(issue_id, bool):
+        names.add(str(issue_id))
+    return names
+
+
+def _jql_link_ref_matches(ref, key: str, numeric_id: str) -> bool:
+    """Whether a linked issue reference points at the issue with ``key`` and ``numeric_id``."""
+    if not isinstance(ref, dict):
+        return False
+    ref_key = ref.get("key")
+    if isinstance(ref_key, str) and ref_key.lower() == key.lower():
+        return True
+    ref_id = ref.get("id")
+    return (
+        isinstance(ref_id, (str, int))
+        and not isinstance(ref_id, bool)
+        and str(ref_id) == str(numeric_id)
+    )
+
+
+def _jql_linked_issue_names(conn, issue_row, types) -> set[str]:
+    """The names of the issues linked to ``issue_row``, in either direction, whose link
+    description from ``issue_row``'s side is one of ``types`` in lower case when any is given.
+
+    A corpus may store a link on only one of its two issues, so links on the named issue and links
+    on any other issue that point to it are both read. An issue name matches its key without case
+    or its numeric id as spelled."""
+    named_key = str(issue_row["key"])
+    named_id = str(issue_row["numeric_id"])
+    wanted = {t.lower() for t in types if isinstance(t, str)}
+
+    def allowed(link_type: dict, side: str) -> bool:
+        if not wanted:
+            return True
+        description = link_type.get(side)
+        return isinstance(description, str) and description.lower() in wanted
+
+    found = set()
+    rows = conn.execute("SELECT key, numeric_id, issuelinks FROM jira_issues").fetchall()
+    for row in rows:
+        links = store.jcol(row, "issuelinks")
+        if not isinstance(links, list):
+            continue
+        same = isinstance(row["key"], str) and row["key"].lower() == named_key.lower()
+        if same:
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+                link_type = link.get("type")
+                if not isinstance(link_type, dict):
+                    link_type = {}
+                for ref_field, description in (
+                    ("outwardIssue", "outward"),
+                    ("inwardIssue", "inward"),
+                ):
+                    if allowed(link_type, description):
+                        found.update(_jql_link_ref_names(link.get(ref_field)))
+            continue
+        other = set()
+        if isinstance(row["key"], str) and row["key"]:
+            other.add(row["key"].lower())
+        if row["numeric_id"] is not None:
+            other.add(str(row["numeric_id"]))
+        if not other:
+            continue
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+            link_type = link.get("type")
+            if not isinstance(link_type, dict):
+                link_type = {}
+            if _jql_link_ref_matches(link.get("outwardIssue"), named_key, named_id):
+                if allowed(link_type, "inward"):
+                    found.update(other)
+            if _jql_link_ref_matches(link.get("inwardIssue"), named_key, named_id):
+                if allowed(link_type, "outward"):
+                    found.update(other)
+    return found
+
+
+def _key_from_jql(jql: str, conn, ids):
     """A test of a row for the `key`, `issuekey` and `id` clauses in ``jql``, or ``None`` when it
     carries none.
 
@@ -3101,15 +3210,41 @@ def _key_from_jql(jql: str):
     On 2026-12-01, `key = 10006` and `id = SCRUM-7` both kept SCRUM-7, whose id was 10006.
     `key is EMPTY`, `key = EMPTY` and `key = null` kept none and `key is not EMPTY` all six.
 
-    Each issue has both a key and an id. Compare keys without case and ids as spelled. Leave
-    range operators, function calls and values of other shapes unread."""
+    Measured on Jira Cloud with `GET /rest/api/3/search/jql` on 2027-01-01: `key`, `issuekey` and
+    `id` under `>`, `>=`, `<` and `<=` order issues of the operand's project by the number after
+    the last `-` as an integer, so `key > K-99` kept K-101 onwards and `key < K-3` kept K-1 and
+    K-2, and a range kept no issue of another project even beside no project clause or beside a
+    project list. The operand is resolved to an issue as `=` resolves it, by key in any case or by
+    numeric id, and the comparison is against that issue's current key; an operand naming no issue,
+    such as one with a leading zero, an id with a leading zero, `99`, an unknown key, a fraction
+    or `EMPTY`, kept none. Quoted and lower-case operands and upper-case field names behaved as
+    their plain forms did.
+
+    Also measured on that date and endpoint: a function call names no issue under `=`, `in`, `!=`,
+    `not in` or a range, so `key = nosuch()`, `key = K()` and `key = currentUser()` kept none,
+    `key != K()` and `key not in (K())` every issue, and a mixed list such as `key in (K, L())`
+    kept K while `key not in (K, L())` kept everything except K. `linkedIssues` was evaluated under
+    `key`, `issuekey` and `id`: it named the issues linked to its argument in either direction, by
+    key in any case or numeric id, with an optional link-type argument matching the link's
+    description seen from the named issue in lower case, so a type's name kept none. A range with
+    any function call kept none. The tree turns `>` under `NOT` into `<=`, so the range operators
+    read under `NOT` as well.
+
+    Each issue has both a key and an id. Equality compares keys without case and ids as spelled;
+    ranges compare an issue's key with the resolved operand's key in the same project, by the
+    integer suffix. Values of another shape leave their equality clause unread."""
 
     def names(row):
         return {row["key"].lower(), str(row["numeric_id"])}
 
+    def call(name: str, args: list[str]) -> set[str]:
+        issue = _jql_key_issue(conn, args[0], ids) if name == "linkedissues" and args else None
+        linked = set() if issue is None else _jql_linked_issue_names(conn, issue, args[1:])
+        return {value for value in linked if _JQL_KEY_VALUE.fullmatch(value)}
+
     fields = dict.fromkeys(("key", "issuekey", "id"), names)
-    clauses = _jql_value_clauses(jql, fields, empty_as_none=True)
-    return _jql_members_test(
+    clauses = _jql_value_clauses(jql, fields, empty_as_none=True, call=call)
+    named = _jql_members_test(
         [
             clause
             for clause in clauses
@@ -3117,6 +3252,27 @@ def _key_from_jql(jql: str):
         ],
         fields,
     )
+    tokens, starts = _jql_clause_starts(jql, fields)
+    ranges = []
+    for i, _ in starts:
+        op = tokens[i + 1][0] if i + 1 < len(tokens) else None
+        if op not in ("<", "<=", ">", ">=") or i + 2 >= len(tokens) or not tokens[i + 2][2]:
+            continue
+        called = i + 3 < len(tokens) and tokens[i + 3][0] == "("
+        issue = None if called else _jql_key_issue(conn, _jql_text(tokens[i + 2][0]), ids)
+        operand = None if issue is None else _jql_key_position(issue["key"])
+        ranges.append((_JQL_COMPARISONS[op], operand))
+    if not ranges:
+        return named
+
+    def matches(row) -> bool:
+        project, number = _jql_key_position(row["key"])
+        return all(
+            operand is not None and operand[0] == project and compare(number, operand[1])
+            for compare, operand in ranges
+        ) and (named is None or named(row))
+
+    return matches
 
 
 def _jql_word(tokens, i: int) -> str | None:
@@ -3145,12 +3301,15 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
+def _jql_value_clauses(
+    jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False, call=None
+):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated. A value is its text,
     unquoted, or ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true.
-    An `is` clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a
-    clause whose value is a function call is left out."""
+    An `is` clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true. A
+    function call stands for the values ``call`` returns for its name, in lower case, and its
+    arguments, and a clause with one is left out when ``call`` is ``None``."""
     tokens, starts = _jql_clause_starts(jql, fields)
 
     def word(i: int) -> str | None:
@@ -3164,12 +3323,25 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none:
             return None
         return _jql_text(tokens[i][0])
 
+    def read(i: int) -> tuple[list | None, int]:
+        """The values token ``i`` stands for, ``None`` for a call left out, and the token past
+        them."""
+        if raw(i + 1) != "(":
+            return [value(i)], i + 1
+        if call is None:
+            return None, i + 1
+        args, j, depth = [], i + 2, 1
+        while depth and raw(j) is not None:
+            depth += {"(": 1, ")": -1}.get(raw(j), 0)
+            if depth == 1 and tokens[j][2]:
+                args.append(_jql_text(tokens[j][0]))
+            j += 1
+        return list(call(_jql_text(tokens[i][0]).lower(), args)), j
+
     clauses = []
     for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
-            if raw(i + 3) == "(":  # a function call
-                continue
-            values = [value(i + 2)]
+            values, _ = read(i + 2)
             negate = raw(i + 1) == "!="
         elif not with_is and word(i + 1) == "is":
             continue
@@ -3180,17 +3352,21 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none:
         else:
             negate = word(i + 1) == "not"
             j = i + 2 if negate else i + 1
-            if word(j) != "in" or raw(j + 1) != "(":
+            if word(j) != "in" or "(" not in (raw(j + 1), raw(j + 2)):
                 continue
-            values, j = [], j + 2
-            while raw(j) not in (")", None):
-                if raw(j) == "(":  # a function call among the values
-                    values = None
-                    break
-                if tokens[j][2]:
-                    values.append(value(j))
-                j += 1
-        if values:
+            if raw(j + 1) != "(":  # a function call in place of the list
+                values, _ = read(j + 1)
+            else:
+                values, j = [], j + 2
+                while values is not None and raw(j) not in (")", None):
+                    if raw(j) == "(":
+                        values = None
+                    elif tokens[j][2]:
+                        more, j = read(j)
+                        values = None if more is None else values + more
+                    else:
+                        j += 1
+        if values is not None:
             clauses.append((text, values, negate))
     return clauses
 
@@ -3719,7 +3895,7 @@ def _date_from_jql(jql: str):
     return kept
 
 
-def _jql_tests(jql: str, caller: Caller, known: Callable[[], set[str]]) -> list:
+def _jql_tests(jql: str, conn, caller: Caller, ids, known: Callable[[], set[str]]) -> list:
     """A test of a row for each reader of ``jql``, one clause or several joined by `AND`, that reads
     a clause of it. `project` and the text fields, which the store narrows by, are not among them.
     ``known`` is :func:`_assignee_history_from_jql`'s."""
@@ -3733,7 +3909,7 @@ def _jql_tests(jql: str, caller: Caller, known: Callable[[], set[str]]) -> list:
         person("reporter", lambda row: row["reporter_email"] or row["author_email"]),
         person("creator", lambda row: row["author_email"]),
         _assignee_history_from_jql(jql, caller, known),
-        _key_from_jql(jql),
+        _key_from_jql(jql, conn, ids),
         _name_from_jql(jql),
         _priority_rank_from_jql(jql),
         _date_from_jql(jql),
@@ -3812,7 +3988,7 @@ def _jql_tree_test(conn, parser: _JqlParser, caller: Caller, request: Request, i
         projects = _project_from_jql(conn, clause, request)
         if projects is not None:
             return lambda row: row["project"] in projects
-        tests = _jql_tests(clause, caller, known)
+        tests = _jql_tests(clause, conn, caller, ids, known)
         if not tests:
             return lambda row: True
         return lambda row: all(test(row) for test in tests) != negated

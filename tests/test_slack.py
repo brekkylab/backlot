@@ -5602,6 +5602,26 @@ def test_slack_refuses_a_body_past_2_mib_but_on_the_five_names_real_leaves_out(c
         "files.completeUploadExternal",
         "chat.unfurl",
     ]
+    # path, and the name it is answered as, or None for the 413. Sent over a socket, because the
+    # client resolves a dot segment it is given unescaped
+    dotted = [
+        ("./chat.postMessage", "chat.postMessage"),
+        ("x/../chat.postMessage", "chat.postMessage"),
+        ("api.test/../chat.postMessage", "chat.postMessage"),
+        ("%2e/chat.postMessage", "chat.postMessage"),
+        ("x/%2e%2e/chat.postMessage", "chat.postMessage"),
+        (".\\chat.postMessage", "chat.postMessage"),
+        (".//chat.postMessage", "chat.postMessage"),
+        ("./chat.update", "chat.update"),
+        ("./files.upload", "files.upload"),
+        ("./files.completeUploadExternal", "files.completeUploadExternal"),
+        ("./chat.unfurl", "chat.unfurl"),
+        ("chat.postMessage/../api.test", None),
+        ("chat.postMessage/%2e%2e/api.test", None),
+        ("./%2Fchat.postMessage", None),
+        ("x/../%5Cchat.postMessage", None),
+        ("x%2F..%2Fchat.postMessage", None),
+    ]
     got, expected = {}, {}
     refusal = (413, "text/plain", "envoy", "envoy-www", "close", b"Payload Too Large")
     names = ("content-type", "server", "x-edge-backend", "connection")
@@ -5637,6 +5657,17 @@ def test_slack_refuses_a_body_past_2_mib_but_on_the_five_names_real_leaves_out(c
         at_limit.json()["args"] == {"a": "x" * (limit - 2)},
     )
     expected["at the limit"] = (200, True)
+    plain = {"Content-Type": "text/plain"}
+    for path, name in dotted:
+        conn = http.client.HTTPConnection(urllib.parse.urlsplit(base_url).netloc, timeout=60)
+        conn.request("POST", f"/slack/api/{path}", b"x" * (limit + 1), plain)
+        r = conn.getresponse()
+        got["dotted", path] = (r.status, r.read())
+        conn.close()
+        expected["dotted", path] = (413, b"Payload Too Large")
+        if name is not None:
+            small = client.post(f"/slack/api/{name}", headers=plain, content=b"x")
+            expected["dotted", path] = (small.status_code, small.content)
     assert got == expected
     # past the limit the 413 does not wait for the rest of the body, which is never sent here
     conn = http.client.HTTPConnection(urllib.parse.urlsplit(base_url).netloc, timeout=60)

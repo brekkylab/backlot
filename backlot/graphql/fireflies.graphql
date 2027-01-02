@@ -51,9 +51,9 @@ type Query {
     keyword: String
     "Which text `keyword` searches: title | sentences | all. Defaults to all."
     scope: String
-    "Only meetings recorded at or after this instant (ISO 8601). Numeric bounds are ignored."
+    "Only meetings recorded at or after this instant, as `new Date()` reads it. Numbers are ignored."
     fromDate: DateTime
-    "Only meetings recorded at or before this instant (ISO 8601). Numeric bounds are ignored."
+    "Only meetings recorded at or before this instant, as `new Date()` reads it. Numbers are ignored."
     toDate: DateTime
     "The meeting host's address."
     host_email: String

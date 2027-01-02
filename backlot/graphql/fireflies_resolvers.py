@@ -17,7 +17,6 @@ Three things are worth knowing before reading further:
 
 from __future__ import annotations
 
-import datetime as _dt
 import math
 import re
 import secrets
@@ -26,7 +25,7 @@ import string
 from graphql import GraphQLError
 
 from backlot import store, synth
-from backlot.graphql import node_utf8
+from backlot.graphql import node_utf8, v8_date
 
 # Fireflies' own page size and its documented hard cap.
 PAGE_DEFAULT = 25
@@ -69,46 +68,13 @@ def clamp_skip(value) -> int:
     return max(0, n)
 
 
-def to_epoch_seconds(value) -> int | None:
-    """Return the transcript range bound in Unix seconds, or None for no bound."""
-    # api.fireflies.ai (2026-10-21) accepted numeric fromDate and toDate without
-    # filtering, even for a transcript's millisecond timestamp. ISO strings filtered.
-    if not isinstance(value, str):
-        return None
-    s = value.strip()
-    if not s:
-        return None
-    # On api.fireflies.ai, transcripts read a four-digit string as January 1 of that year
-    # (2026-10-21, fromDate "2027" and toDate "2026"). Python's datetime starts at year 1.
-    if s == "0000":
-        return _DATE_SERVED[0] // 1000
-    if re.fullmatch(r"[0-9]{4}", s):
-        s += "-01-01"
-    if s.lstrip("-").isdigit():
-        n = float(int(s))
-        return int(n / 1000) if abs(n) > 1e11 else int(n)
-    try:
-        dt = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return int((dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)).timestamp())
+def to_epoch_millis(value) -> int | None:
+    """Return the transcript range bound in Unix milliseconds, or None for no bound.
 
-
-def _past_last_year(value) -> bool:
-    """On api.fireflies.ai, transcripts answered a field error for fromDate "10000",
-    "100000", "275760" and "+010000-01-01" and toDate "275760", but served "9999" and
-    "9999-12-31" (2026-10-21). The last day V8 can represent is +275760-09-13.
-    """
-    if not isinstance(value, str):
-        return False
-    s = value.strip()
-    if re.fullmatch(r"[0-9]+", s):
-        digits = s.lstrip("0")
-        return 5 <= len(digits) <= 6 and int(digits) <= 275760
-    return bool(
-        re.fullmatch(r"\+[0-9]{6}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])", s)
-        and "+010000-01-01" <= s <= "+275760-09-13"
-    )
+    api.fireflies.ai accepted numeric fromDate and toDate without filtering, even for a
+    transcript's millisecond timestamp (2026-10-21), and reads a string as V8's ``new Date()``
+    does, ISO 8601 or not, in UTC where it names no zone (2027-01-02)."""
+    return v8_date.parse(value) if isinstance(value, str) else None
 
 
 def _millis(ts) -> float | None:
@@ -514,20 +480,15 @@ def _utf8_len(units: str) -> int | None:
     return len(text.encode("utf-8"))
 
 
-def _not_a_js_date(value) -> bool:
-    """Whether real refuses ``value`` as a date. On 2026-10-21 api.fireflies.ai refused the strings
-    V8's ``new Date()`` reads as an Invalid Date and no number or boolean. This tells the two kinds
-    of string that need no date parser: one with no ASCII digit, which V8 never reads, and one of
-    ASCII digits only, which it reads as a year when it has four and otherwise by value. Any other
-    string is left to :func:`_past_last_year` and :func:`to_epoch_seconds`."""
+def _not_a_search_date(value) -> bool:
+    """Whether real refuses ``value`` as fromDate or toDate: a string V8's ``new Date()`` reads as
+    an Invalid Date, or as an instant outside the UTC years 0000 to 9999. "-000001-12-31", "10000"
+    and "9999-12-31T23:59:59-01:00" were refused, and "0000-01-01" and "9999-12-31T23:59:59.999Z"
+    served, as every number and boolean was (api.fireflies.ai, 2027-01-02)."""
     if not isinstance(value, str):
         return False
-    if not re.search("[0-9]", value):
-        return True
-    if not re.fullmatch("[0-9]+", value) or len(value) == 4:
-        return False
-    digits = value.lstrip("0")
-    return len(digits) > 6 or 13 <= int(digits or "0") <= 31 or int(digits or "0") > 275760
+    ms = v8_date.parse(value)
+    return ms is None or not _DATE_SERVED[0] <= ms <= _DATE_SERVED[1]
 
 
 _SCOPE_ENUM = "scope must be one of the following values: title, sentences, all"
@@ -576,8 +537,9 @@ def _validate_transcripts(arguments):
         if math.isinf(date):
             add("date", "isNumber", "date must be a number conforming to the specified constraints")
     for name in ("fromDate", "toDate"):
-        if _not_a_js_date(arguments[name]):
-            add(name, "isDate", f"{name} must be a Date instance")
+        if _not_a_search_date(arguments[name]):
+            message = f"{name} must be a valid date with a four-digit UTC year"
+            add(name, "IsTranscriptSearchDate", message)
     limit, skip = arguments["limit"], arguments["skip"]
     if limit is not None:
         if limit <= 0:
@@ -671,10 +633,11 @@ def resolve_transcripts(
     organizers = [*(organizers or []), *([organizer_email] if organizer_email else [])]
     participants = [*(participants or []), *([participant_email] if participant_email else [])]
 
-    if _past_last_year(fromDate) or _past_last_year(toDate):
-        raise _service_unavailable(ctx)
-    from_ts = to_epoch_seconds(fromDate)
-    to_ts = to_epoch_seconds(toDate)
+    # Transcripts are stored by the second, so `fromDate` rounds up: real served the one at T for
+    # T and not for a millisecond after it (2027-01-02).
+    from_ms, to_ms = to_epoch_millis(fromDate), to_epoch_millis(toDate)
+    from_ts = None if from_ms is None else -(-from_ms // 1000)
+    to_ts = None if to_ms is None else to_ms // 1000
     if date is not None:
         ms = math.trunc(date)
         if not _DATE_SERVED[0] <= ms <= _DATE_SERVED[1]:
@@ -923,5 +886,5 @@ __all__ = [
     "PAGE_MAX",
     "clamp_limit",
     "clamp_skip",
-    "to_epoch_seconds",
+    "to_epoch_millis",
 ]

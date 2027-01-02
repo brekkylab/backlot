@@ -56,6 +56,10 @@ def _exclusive(name):
     return _field(name, _excl(name))
 
 
+def _not_a_search_date(name):
+    return ("IsTranscriptSearchDate", f"{name} must be a valid date with a four-digit UTC year")
+
+
 def _excl(name):
     message = _SINGULAR_MESSAGE
     if name in ("organizers", "participants"):
@@ -174,8 +178,8 @@ _ALL_PERSON = (
         (
             'toDate: "x", fromDate: "x", skip: -1, limit: 0',
             [
-                _field("fromDate", ("isDate", "fromDate must be a Date instance")),
-                _field("toDate", ("isDate", "toDate must be a Date instance")),
+                _field("fromDate", _not_a_search_date("fromDate")),
+                _field("toDate", _not_a_search_date("toDate")),
                 _field("limit", ("isPositive", "limit must be a positive number")),
                 _field("skip", ("min", "skip must not be less than 0")),
             ],
@@ -210,7 +214,7 @@ _ALL_PERSON = (
             'scope: "bogus", fromDate: "x", limit: 0, mine: true, user_id: "x"',
             [
                 _field("scope", _SCOPE_KEYWORD, _SCOPE_ENUM),
-                _field("fromDate", ("isDate", "fromDate must be a Date instance")),
+                _field("fromDate", _not_a_search_date("fromDate")),
                 _field("limit", ("isPositive", "limit must be a positive number")),
                 _exclusive("userId"),
                 _exclusive("mine"),
@@ -229,7 +233,7 @@ _ALL_PERSON = (
             'date: 1e308, toDate: "x"',
             [
                 _field("date", ("max", _DATE)),
-                _field("toDate", ("isDate", "toDate must be a Date instance")),
+                _field("toDate", _not_a_search_date("toDate")),
             ],
         ),
         (
@@ -241,8 +245,8 @@ _ALL_PERSON = (
             [
                 _field("scope", _SCOPE_ENUM),
                 _field("date", ("max", _DATE)),
-                _field("fromDate", ("isDate", "fromDate must be a Date instance")),
-                _field("toDate", ("isDate", "toDate must be a Date instance")),
+                _field("fromDate", _not_a_search_date("fromDate")),
+                _field("toDate", _not_a_search_date("toDate")),
                 _field("limit", ("isPositive", "limit must be a positive number")),
                 _field("skip", ("min", "skip must not be less than 0")),
             ],
@@ -265,21 +269,31 @@ def test_fireflies_measured_compound_refusal(fireflies_http, arguments, fields):
         ("limit: 51", "limit", "max", "limit must not be greater than 50"),
         ("skip: -1", "skip", "min", "skip must not be less than 0"),
         ("skip: 5001", "skip", "max", "skip must not be greater than 5000"),
-        ('fromDate: "not-a-date"', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: "1700000000000"', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: "13"', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: "275761"', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: ""', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: "Jan"', "fromDate", "isDate", "fromDate must be a Date instance"),
-        ('fromDate: "\\uff11\\uff12"', "fromDate", "isDate", "fromDate must be a Date instance"),
+        ('fromDate: "not-a-date"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "1700000000000"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "13"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "275761"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: ""', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "Jan"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "2026-13-01"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "Sep 20 2026 x"', "fromDate", *_not_a_search_date("fromDate")),
+        ('toDate: "Sep 20 2026 x"', "toDate", *_not_a_search_date("toDate")),
+        ('fromDate: "\\uff11\\uff12"', "fromDate", *_not_a_search_date("fromDate")),
         pytest.param(
             f'fromDate: "{"9" * 4301}"',
             "fromDate",
-            "isDate",
-            "fromDate must be a Date instance",
+            *_not_a_search_date("fromDate"),
             id="fromDate-4301-digits",
         ),
-        ('toDate: "not-a-date"', "toDate", "isDate", "toDate must be a Date instance"),
+        ('toDate: "not-a-date"', "toDate", *_not_a_search_date("toDate")),
+        ('fromDate: "10000"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "275760"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "+010000-01-01"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "Jan 1 10000"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "9999-12-31T23:59:59-01:00"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "-000001-12-31"', "fromDate", *_not_a_search_date("fromDate")),
+        ('fromDate: "0000-01-01T00:00:00+01:00"', "fromDate", *_not_a_search_date("fromDate")),
+        ('toDate: "-000001-12-31T23:59:59.999Z"', "toDate", *_not_a_search_date("toDate")),
         (
             'organizers: ["nope"]',
             "organizers",
@@ -309,8 +323,7 @@ def test_fireflies_measured_compound_refusal(fireflies_http, arguments, fields):
         (
             'organizers: [""], fromDate: "x"',
             "fromDate",
-            "isDate",
-            "fromDate must be a Date instance",
+            *_not_a_search_date("fromDate"),
         ),
         ('organizers: [""], mine: true', "organizers", *_excl("organizers")),
         (
@@ -440,6 +453,8 @@ def test_fireflies_measured_email_whitespace(fireflies_http, key, side):
         'fromDate: "00"',
         'fromDate: "0013"',
         'fromDate: "32"',
+        'fromDate: "0000-01-01"',
+        'fromDate: "9999-12-31T23:59:59.999Z"',
         'fromDate: "Jan 1 2020"',
         'fromDate: "Wed, 01 Jan 2020 00:00:00 GMT"',
         "fromDate: true",
@@ -465,11 +480,6 @@ def test_fireflies_measured_validation_boundaries(fireflies_http, arguments):
 @pytest.mark.parametrize(
     "arguments",
     [
-        'fromDate: "10000"',
-        'fromDate: "100000"',
-        'fromDate: "275760"',
-        'fromDate: "+010000-01-01"',
-        'toDate: "275760"',
         "date: 253402300800000",
         "date: 8639999999999999",
         "date: -62167219200001",

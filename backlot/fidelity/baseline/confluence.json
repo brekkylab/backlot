@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/confluence/swagger.v3.json",
     "https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json"
   ],
-  "measured": "2026-12-30",
+  "measured": "2027-01-02",
   "operations": [
     {
       "operation": "DELETE /admin-key",
@@ -1130,9 +1130,7 @@
     {
       "operation": "GET /pages/{}/attachments",
       "id": "getPageAttachments",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /pages/{}/children",
@@ -1165,30 +1163,22 @@
     {
       "operation": "GET /pages/{}/direct-children",
       "id": "getPageDirectChildren",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /pages/{}/footer-comments",
       "id": "getPageFooterComments",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /pages/{}/inline-comments",
       "id": "getPageInlineComments",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /pages/{}/labels",
       "id": "getPageLabels",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /pages/{}/likes/count",

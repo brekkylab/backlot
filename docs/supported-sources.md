@@ -15,7 +15,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 <!-- generated:sources start -->
 | `source_type` | Service | URL prefix | Endpoints | Record schema | What one record is |
 |---|---|---|---|---|---|
-| `confluence` | Confluence | `/atlassian/wiki/rest/api` `/atlassian/wiki/api/v2` | 18 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
+| `confluence` | Confluence | `/atlassian/wiki/rest/api` `/atlassian/wiki/api/v2` | 23 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
 | `fireflies` | Fireflies | `/fireflies/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`fireflies.schema.json`](../backlot/schemas/fireflies.schema.json) | A Fireflies.ai meeting transcript. |
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
 | `gmail` | Gmail | `/gmail/v1` | 11 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
@@ -51,6 +51,11 @@ Ordered as the table above, by `source_type`.
 | `space/{key}` | `expand=description,permissions` |
 | `/atlassian/wiki/api/v2/pages` | `id`, `space-id`, `status`, `title` (whole title, ignoring case), `body-format` (`storage`, `atlas_doc_format` or `markdown`; `view` is a 400), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250) |
 | `/atlassian/wiki/api/v2/pages/{id}` | `body-format`: `storage`, `atlas_doc_format`, `view` or `export_view`, in any case. Without it `body` is `{}`, and so it is for the four real renders and Backlot does not (`anonymous_export_view`, `styled_view`, `editor` and `markdown`). `position` is `null`, as a corpus gives none. A blogpost's id is a 404 here |
+| `/atlassian/wiki/api/v2/pages/{id}/direct-children` | `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). Rows carry `id`, `status`, `title` and `type` (omitting `childPosition` when `position` is `null`) |
+| `/atlassian/wiki/api/v2/pages/{id}/footer-comments` | `body-format` (`storage`, `atlas_doc_format` or `markdown`; omitted leaves `body` off), `status`, `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). `resolutionStatus` is `null` |
+| `/atlassian/wiki/api/v2/pages/{id}/inline-comments` | `body-format`, `status`, `resolution-status`, `sort`, `cursor`, `limit` (default 25, max 250). Always empty: a corpus states footer comments only |
+| `/atlassian/wiki/api/v2/pages/{id}/attachments` | `sort`, `cursor`, `status`, `mediaType`, `filename`, `limit` (default 50, max 250). Always empty: a corpus states no attachment |
+| `/atlassian/wiki/api/v2/pages/{id}/labels` | `prefix` (`my`, `team`, `global` or `system`; all labels are `global`), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). Missing page returns `404` `Content with id: {id} and type: page not found` |
 | `/atlassian/wiki/api/v2/spaces` | `ids`, `keys` (ignoring case), `type`, `status`, `sort` (validated, ascending `id` order served), `description-format` (`plain` or `view`; without it `description` is `null`), `cursor`, `limit` (default 25, max 250) |
 | `/atlassian/wiki/api/v2/spaces/{id}` | `description-format`: `plain` or `view`, in any case. Without it `description` is `{}`. `icon` is `null`, as `include-icon` is not served |
 | `/atlassian/wiki/api/v2/spaces/{id}/pages` | `depth` (`all` or `root`), `status`, `title`, `body-format` (`storage`, `atlas_doc_format` or `markdown`), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). Missing or unreadable space returns `404` `Could not find space with id {id}` |

@@ -4064,6 +4064,11 @@ def v2_space_not_found(number: int) -> AtlassianError:
     return v2_error(404, "NOT_FOUND", f"Could not find space with id {{{number}}}")
 
 
+def v2_content_not_found(number: int) -> AtlassianError:
+    """Confluence v2's 404 on `pages/{id}/labels` for a missing page (2026-12-28)."""
+    return v2_error(404, "NOT_FOUND", f"Content with id: {number} and type: page not found")
+
+
 def v2_invalid_cursor(value: str) -> AtlassianError:
     """Confluence v2's 400 for an empty, malformed, or incompatible listing cursor (2026-12-29)."""
     return v2_error(

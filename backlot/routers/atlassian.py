@@ -5219,13 +5219,15 @@ def _v2_id_list(request: Request, name: str) -> set[int] | None:
     return parsed or None
 
 
-def _v2_status_list(request: Request, expected_type: str, allowed: tuple[str, ...]) -> list[str]:
-    """Parse comma-separated or repeated ``status`` values; an empty list filters nothing."""
-    items = _v2_list_values(request, "status")
+def _v2_status_list(
+    request: Request, expected_type: str, allowed: tuple[str, ...], *, name: str = "status"
+) -> list[str]:
+    """Parse comma-separated or repeated enum values for ``name``; an empty list filters nothing."""
+    items = _v2_list_values(request, name)
     out: list[str] = []
     for raw in items:
         if raw.upper() not in allowed:
-            raise errors_atlassian.v2_invalid_param("status", raw, expected_type, allowed)
+            raise errors_atlassian.v2_invalid_param(name, raw, expected_type, allowed)
         out.append(raw.upper().lower())
     return out
 
@@ -5242,11 +5244,11 @@ def _v2_sort(request: Request, expected_type: str, allowed: tuple[str, ...]) -> 
     return order
 
 
-def _v2_limit_parse(request: Request) -> int:
-    """Parse ``limit`` as a Java ``int`` (first value wins, empty/absent defaults to 25)."""
+def _v2_limit_parse(request: Request, *, default: int = 25) -> int:
+    """Parse ``limit`` as a Java ``int`` (first value wins, empty/absent defaults to ``default``)."""
     values = request.query_params.getlist("limit")
     if not values or values[0] == "":
-        return 25
+        return default
     number = _java_long(values[0], (-(2**31), 2**31 - 1))
     if number is None:
         raise errors_atlassian.v2_invalid_param("limit", values[0], "int")
@@ -5287,7 +5289,7 @@ def _v2_decode_cursor(request: Request, *, expected_kind: str) -> dict | None:
         raise errors_atlassian.v2_invalid_cursor(raw) from None
     if (
         not isinstance(data, dict)
-        or data.get("k") not in ("c", "s")
+        or data.get("k") not in ("c", "s", "cm", "lb", "at")
         or type(data.get("id")) is not int
         or not -(2**63) <= data["id"] < 2**63
         or not isinstance(data.get("s"), str)
@@ -5714,14 +5716,298 @@ async def confluence_v2_page_get(
     )
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
+    row = _v2_require_page(conn, ids, parsed_id)
+    response.headers["Link"] = f'<{_site(request)}/wiki>; rel="base"'
+    return _v2_page_row(conn, request, row, body_format, single=True)
+
+
+_P_V2_DIRECT_CHILDREN = {"parameters": [qp("cursor"), qp("limit", "integer"), qp("sort")]}
+_P_V2_FOOTER_COMMENTS = {
+    "parameters": [
+        qp("body-format"),
+        qp("status"),
+        qp("sort"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_INLINE_COMMENTS = {
+    "parameters": [
+        qp("body-format"),
+        qp("status"),
+        qp("resolution-status"),
+        qp("sort"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_ATTACHMENTS = {
+    "parameters": [
+        qp("sort"),
+        qp("cursor"),
+        qp("status"),
+        qp("mediaType"),
+        qp("filename"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_LABELS = {"parameters": [qp("prefix"), qp("sort"), qp("cursor"), qp("limit", "integer")]}
+
+_V2_CHILD_PAGE_SORTS = (
+    "created-date",
+    "-created-date",
+    "id",
+    "-id",
+    "child-position",
+    "-child-position",
+    "modified-date",
+    "-modified-date",
+)
+_V2_COMMENT_STATUSES = ("CURRENT", "ARCHIVED", "TRASHED", "DELETED", "HISTORICAL", "DRAFT")
+_V2_COMMENT_SORTS = ("created-date", "-created-date", "modified-date", "-modified-date")
+_V2_RESOLUTION_STATUSES = ("RESOLVED", "OPEN", "DANGLING", "REOPENED")
+_V2_ATTACHMENT_STATUSES = ("CURRENT", "ARCHIVED", "TRASHED")
+_V2_ATTACHMENT_SORTS = ("created-date", "-created-date", "modified-date", "-modified-date")
+_V2_LABEL_PREFIXES = ("MY", "TEAM", "GLOBAL", "SYSTEM")
+_V2_LABEL_SORTS = ("created-date", "-created-date", "id", "-id", "name", "-name")
+
+
+def _v2_require_page(conn, ids, parsed_id: int):
+    """Two-step page lookup shared by `pages/{id}` and its sub-resource listings."""
     row = store.confluence_by_id(conn, parsed_id)
     if row is None or (row["subtype"] or "page") != "page":
         raise errors_atlassian.v2_not_found("page", parsed_id)
     # A page the caller cannot view has a title of its own (Confluence Cloud, 2026-12-28).
     if store.confluence_by_id(conn, parsed_id, visible_ids=ids) is None:
         raise errors_atlassian.v2_error(404, "NOT_FOUND", "Not Found")
-    response.headers["Link"] = f'<{_site(request)}/wiki>; rel="base"'
-    return _v2_page_row(conn, request, row, body_format, single=True)
+    return row
+
+
+def _v2_footer_comment_row(conn, request: Request, page, comment, body_format: str | None) -> dict:
+    """One footer comment row for `pages/{id}/footer-comments`."""
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    key = synth.confluence_space_key(page["space"])
+    created = page["created_ts"] if page["created_ts"] is not None else synth.epoch(str(page["id"]))
+    webui = _confluence_webui(request, conn, page, key, "page", created)
+    row = {
+        "id": cid,
+        "status": "current",
+        "title": f"Re: {page['id']}",
+        "pageId": str(page["id"]),
+        "version": {
+            "number": 1,
+            "message": "",
+            "minorEdit": False,
+            "authorId": synth.atlassian_account_id(author),
+            "createdAt": synth.rfc3339_millis(ts),
+            "ncsStepVersion": None,
+        },
+        "resolutionStatus": None,
+        "_links": {"webui": f"{webui}?focusedCommentId={cid}"},
+    }
+    if body_format is not None:
+        writer = _confluence_body_writers(comment["body"]).get(body_format)
+        row["body"] = (
+            {body_format: {"representation": body_format, "value": writer()}} if writer else {}
+        )
+    return row
+
+
+@router.get(
+    "/wiki/api/v2/pages/{page_id}/direct-children",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_DIRECT_CHILDREN,
+)
+async def confluence_v2_page_direct_children(
+    request: Request,
+    response: Response,
+    page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 direct child pages listing."""
+    caller = _v2_caller(request)
+    parsed_id = _v2_id(page_id)
+    sort = _v2_sort(request, "ChildPageSortOrder", _V2_CHILD_PAGE_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="c")
+    limit = _v2_limit_parse(request)
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    _v2_require_page(conn, ids, parsed_id)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0:
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    kids = sorted(
+        (
+            k
+            for k in store.children(conn, "confluence", parsed_id, visible_ids=ids)
+            if (k["subtype"] or "page") == "page" and (cursor is None or k["id"] > cursor["id"])
+        ),
+        key=lambda k: k["id"],
+    )
+    page = kids[:limit]
+    has_more = len(kids) > limit
+    # Corpus gives no sibling position, so `childPosition` is omitted.
+    results = [
+        {"id": str(k["id"]), "status": "current", "title": k["title"], "type": "page"} for k in page
+    ]
+    next_cur = _v2_encode_cursor("c", active_sort, page[-1]["id"]) if has_more and page else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
+
+
+@router.get(
+    "/wiki/api/v2/pages/{page_id}/footer-comments",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_FOOTER_COMMENTS,
+)
+async def confluence_v2_page_footer_comments(
+    request: Request,
+    response: Response,
+    page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 footer comments listing for a page."""
+    caller = _v2_caller(request)
+    parsed_id = _v2_id(page_id)
+    statuses = _v2_status_list(request, "ContentStatus", _V2_COMMENT_STATUSES)
+    sort = _v2_sort(request, "CommentSortOrder", _V2_COMMENT_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="cm")
+    limit = _v2_limit_parse(request)
+    body_format = _v2_format(
+        request, "body-format", "PrimaryBodyRepresentation", _V2_LIST_BODY_FORMATS
+    )
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    page_row = _v2_require_page(conn, ids, parsed_id)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (statuses and "current" not in statuses):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    comments = sorted(
+        (
+            (int(synth.atlassian_comment_id(c["id"])), c)
+            for c in store.doc_comments(conn, "confluence", parsed_id)
+            if cursor is None or int(synth.atlassian_comment_id(c["id"])) > cursor["id"]
+        ),
+        key=lambda item: item[0],
+    )
+    window = comments[:limit]
+    has_more = len(comments) > limit
+    results = [_v2_footer_comment_row(conn, request, page_row, c, body_format) for _, c in window]
+    next_cur = _v2_encode_cursor("cm", active_sort, window[-1][0]) if has_more and window else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
+
+
+@router.get(
+    "/wiki/api/v2/pages/{page_id}/inline-comments",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_INLINE_COMMENTS,
+)
+async def confluence_v2_page_inline_comments(
+    request: Request,
+    response: Response,
+    page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 inline comments listing (always empty: corpus holds footer comments)."""
+    caller = _v2_caller(request)
+    parsed_id = _v2_id(page_id)
+    _v2_status_list(request, "ContentStatus", _V2_COMMENT_STATUSES)
+    _v2_status_list(
+        request,
+        "InlineCommentResolutionStatus",
+        _V2_RESOLUTION_STATUSES,
+        name="resolution-status",
+    )
+    _v2_sort(request, "CommentSortOrder", _V2_COMMENT_SORTS)
+    _v2_decode_cursor(request, expected_kind="cm")
+    limit = _v2_limit_parse(request)
+    _v2_format(request, "body-format", "PrimaryBodyRepresentation", _V2_LIST_BODY_FORMATS)
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    _v2_require_page(conn, ids, parsed_id)
+    return _v2_list_response(request, response, [], limit=limit, has_more=False, next_cursor=None)
+
+
+@router.get(
+    "/wiki/api/v2/pages/{page_id}/attachments",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_ATTACHMENTS,
+)
+async def confluence_v2_page_attachments(
+    request: Request,
+    response: Response,
+    page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 attachments listing (always empty: corpus states no attachment)."""
+    caller = _v2_caller(request)
+    parsed_id = _v2_id(page_id)
+    _v2_status_list(request, "AttachmentStatus", _V2_ATTACHMENT_STATUSES)
+    _v2_sort(request, "AttachmentSortOrder", _V2_ATTACHMENT_SORTS)
+    _v2_decode_cursor(request, expected_kind="at")
+    limit = _v2_limit_parse(request, default=50)
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    _v2_require_page(conn, ids, parsed_id)
+    return _v2_list_response(request, response, [], limit=limit, has_more=False, next_cursor=None)
+
+
+@router.get(
+    "/wiki/api/v2/pages/{page_id}/labels",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_LABELS,
+)
+async def confluence_v2_page_labels(
+    request: Request,
+    response: Response,
+    page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 labels listing for a page."""
+    caller = _v2_caller(request)
+    parsed_id = _v2_id(page_id)
+    prefix = _v2_format(request, "prefix", "LabelPrefix", _V2_LABEL_PREFIXES, allow_empty=True)
+    sort = _v2_sort(request, "LabelSortOrder", _V2_LABEL_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="lb")
+    limit = _v2_limit_parse(request)
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    row = store.confluence_by_id(conn, parsed_id, visible_ids=ids)
+    if row is None or (row["subtype"] or "page") != "page":
+        raise errors_atlassian.v2_content_not_found(parsed_id)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (prefix is not None and prefix != "global"):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    labels = sorted(
+        (
+            (synth.confluence_id(lbl), lbl)
+            for lbl in store.jcol(row, "labels")
+            if cursor is None or synth.confluence_id(lbl) > cursor["id"]
+        ),
+        key=lambda item: item[0],
+    )
+    window = labels[:limit]
+    has_more = len(labels) > limit
+    results = [{"id": str(lid), "name": lbl, "prefix": "global"} for lid, lbl in window]
+    next_cur = _v2_encode_cursor("lb", active_sort, window[-1][0]) if has_more and window else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
 
 
 @router.get(

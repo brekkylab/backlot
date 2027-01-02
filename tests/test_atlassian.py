@@ -24452,3 +24452,295 @@ def test_confluence_v2_listings_word_a_refusal_as_real_does(tmp_path):
         # `next` spells the path as it was sent
         spelled = get(f"spaces/%20{eng_id}/pages?limit=1").json()["_links"]["next"]
         assert spelled.startswith(f"/wiki/api/v2/spaces/%20{eng_id}/pages?limit=1&cursor=")
+
+
+def _v2_page_children_corpus() -> list[dict]:
+    return [
+        {
+            "source_type": "confluence",
+            "doc_id": "p-root",
+            "content_id": 1000,
+            "space": "Engineering",
+            "title": "Root Page",
+            "content": "<p>Root</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-01T00:00:00Z",
+            "labels": ["alpha", "beta", "gamma"],
+            "comments": [
+                {
+                    "id": "p-root::c1",
+                    "author_email": "alice@example.com",
+                    "body": "<p>First comment</p>",
+                    "created_ts": "2026-01-02T00:00:00Z",
+                },
+                {
+                    "id": "p-root::c2",
+                    "author_email": "bob@example.com",
+                    "body": "<p>Second comment</p>",
+                    "created_ts": "2026-01-03T00:00:00Z",
+                },
+            ],
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-kid-1",
+            "content_id": 1001,
+            "space": "Engineering",
+            "title": "Child One",
+            "content": "<p>One</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "parent": "p-root",
+            "created": "2026-01-02T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-kid-2",
+            "content_id": 1002,
+            "space": "Engineering",
+            "title": "Child Two",
+            "content": "<p>Two</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "parent": "p-root",
+            "created": "2026-01-03T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-kid-blog",
+            "content_id": 1003,
+            "space": "Engineering",
+            "title": "Child Blog",
+            "content": "<p>Blog</p>",
+            "subtype": "blogpost",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "parent": "p-root",
+            "created": "2026-01-04T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-private",
+            "content_id": 2000,
+            "space": "Secret",
+            "title": "Secret Page",
+            "content": "<p>Secret</p>",
+            "author_email": "alice@example.com",
+            "visibility": "private",
+            "created": "2026-01-05T00:00:00Z",
+            "labels": ["hidden"],
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-bob-pub",
+            "content_id": 3000,
+            "space": "Engineering",
+            "title": "Bob Public",
+            "content": "<p>Bob</p>",
+            "author_email": "bob@example.com",
+            "visibility": "public",
+            "created": "2026-01-06T00:00:00Z",
+        },
+    ]
+
+
+def test_confluence_v2_page_subresources_and_acl(tmp_path):
+    """Covers `direct-children`, `footer-comments`, `inline-comments`, `attachments`, and `labels`
+    under `/wiki/api/v2/pages/{id}`: shapes, cursor walks, validation, cross-cursor mismatches,
+    404 titles, HEAD/Accept/anonymous/deprecation headers, and admin vs scoped ACL."""
+    subpaths = (
+        "direct-children",
+        "footer-comments",
+        "inline-comments",
+        "attachments",
+        "labels",
+    )
+    unauth_404 = {
+        "errors": [{"status": 404, "code": "NOT_FOUND", "title": "Not Found", "detail": None}]
+    }
+    with corpus_client(tmp_path, _v2_page_children_corpus()) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin_h = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        bob_h = {"Authorization": f"Bearer {tok(tokens, 'bob@example.com')}"}
+
+        # HEAD 200 (no content-length), Accept 406, anonymous 404, no v1 deprecation headers
+        for sub in subpaths:
+            base = f"/atlassian/wiki/api/v2/pages/1000/{sub}"
+            head = client.head(base, headers=admin_h)
+            assert head.status_code == 200 and head.content == b""
+            assert "content-length" not in head.headers
+            assert "deprecation" not in head.headers and "warning" not in head.headers
+            unauth = client.get(f"{base}?limit=251")
+            assert (unauth.status_code, unauth.json()) == (404, unauth_404)
+            bad_accept = client.get(base, headers={**admin_h, "Accept": "image/png"})
+            assert bad_accept.status_code == 406
+            assert bad_accept.headers["content-type"] == "text/html;charset=utf-8"
+
+        # direct-children: strict keys (no childPosition, no spaceId), excludes blogpost, cursor walk
+        child_ids: list[str] = []
+        url = "/wiki/api/v2/pages/1000/direct-children?limit=1"
+        child_cursor = None
+        while url:
+            r = client.get(f"/atlassian{url}", headers=admin_h)
+            assert r.status_code == 200
+            data = r.json()
+            for row in data["results"]:
+                assert list(row.keys()) == ["id", "status", "title", "type"]
+                assert row["status"] == "current" and row["type"] == "page"
+                child_ids.append(row["id"])
+            nxt = data["_links"].get("next")
+            if nxt and child_cursor is None:
+                child_cursor = nxt.split("cursor=", 1)[1]
+                assert f'<{nxt}>; rel="next"' in r.headers["link"]
+            url = nxt
+        assert child_ids == ["1001", "1002"]
+
+        # footer-comments: shape, omitted body without body-format, body-format, cursor walk
+        comment_ids: list[str] = []
+        url = "/wiki/api/v2/pages/1000/footer-comments?limit=1"
+        comment_cursor = None
+        while url:
+            r = client.get(f"/atlassian{url}", headers=admin_h)
+            assert r.status_code == 200
+            data = r.json()
+            for row in data["results"]:
+                assert list(row.keys()) == [
+                    "id",
+                    "status",
+                    "title",
+                    "pageId",
+                    "version",
+                    "resolutionStatus",
+                    "_links",
+                ]
+                assert row["pageId"] == "1000" and row["resolutionStatus"] is None
+                assert "body" not in row
+                assert f"focusedCommentId={row['id']}" in row["_links"]["webui"]
+                comment_ids.append(row["id"])
+            nxt = data["_links"].get("next")
+            if nxt and comment_cursor is None:
+                comment_cursor = nxt.split("cursor=", 1)[1]
+            url = nxt
+        assert len(comment_ids) == 2 and comment_ids == sorted(comment_ids, key=int)
+        for fmt in ("storage", "atlas_doc_format", "markdown"):
+            rf = client.get(
+                f"/atlassian/wiki/api/v2/pages/1000/footer-comments?body-format={fmt}",
+                headers=admin_h,
+            )
+            assert rf.status_code == 200
+            body = rf.json()["results"][0]["body"]
+            assert (body == {}) if fmt == "markdown" else (fmt in body)
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/footer-comments?body-format=view",
+                headers=admin_h,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/footer-comments?status=archived",
+                headers=admin_h,
+            ).json()["results"]
+            == []
+        )
+
+        # inline-comments & attachments: empty listings + parameter validation
+        r_inline = client.get(
+            "/atlassian/wiki/api/v2/pages/1000/inline-comments?resolution-status=open",
+            headers=admin_h,
+        )
+        assert (r_inline.status_code, r_inline.json()["results"]) == (200, [])
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/inline-comments?resolution-status=bogus",
+                headers=admin_h,
+            ).status_code
+            == 400
+        )
+        r_att = client.get("/atlassian/wiki/api/v2/pages/1000/attachments", headers=admin_h)
+        assert (r_att.status_code, r_att.json()["results"]) == (200, [])
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/attachments?status=bogus", headers=admin_h
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/attachments?limit=251", headers=admin_h
+            ).status_code
+            == 400
+        )
+
+        # labels: shape, cursor walk, prefix filtering, and measured 404 wording
+        seen_labels: list[str] = []
+        url = "/wiki/api/v2/pages/1000/labels?limit=1"
+        label_cursor = None
+        while url:
+            r = client.get(f"/atlassian{url}", headers=admin_h)
+            assert r.status_code == 200
+            data = r.json()
+            for row in data["results"]:
+                assert list(row.keys()) == ["id", "name", "prefix"]
+                assert row["prefix"] == "global"
+                seen_labels.append(row["name"])
+            nxt = data["_links"].get("next")
+            if nxt and label_cursor is None:
+                label_cursor = nxt.split("cursor=", 1)[1]
+            url = nxt
+        assert sorted(seen_labels) == ["alpha", "beta", "gamma"]
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/labels?prefix=team", headers=admin_h
+            ).json()["results"]
+            == []
+        )
+        assert (
+            client.get(
+                "/atlassian/wiki/api/v2/pages/1000/labels?prefix=bogus", headers=admin_h
+            ).status_code
+            == 400
+        )
+
+        # Cross-endpoint cursor mismatch -> 400
+        assert child_cursor and comment_cursor and label_cursor
+        for path in (
+            f"footer-comments?cursor={child_cursor}",
+            f"labels?cursor={child_cursor}",
+            f"attachments?cursor={child_cursor}",
+            f"direct-children?cursor={comment_cursor}",
+            f"labels?cursor={comment_cursor}",
+            f"direct-children?cursor={label_cursor}",
+            f"footer-comments?cursor={label_cursor}",
+        ):
+            r = client.get(f"/atlassian/wiki/api/v2/pages/1000/{path}", headers=admin_h)
+            assert r.status_code == 400, path
+
+        # Missing/blogpost/unreadable page 404s and ACL scoping
+        for sub in subpaths:
+            missing_title = (
+                "Content with id: 999999 and type: page not found"
+                if sub == "labels"
+                else "Cannot find a page with id [999999]"
+            )
+            rm = client.get(f"/atlassian/wiki/api/v2/pages/999999/{sub}", headers=admin_h)
+            assert (rm.status_code, rm.json()["errors"][0]["title"]) == (404, missing_title), sub
+            blog_title = (
+                "Content with id: 1003 and type: page not found"
+                if sub == "labels"
+                else "Cannot find a page with id [1003]"
+            )
+            rb = client.get(f"/atlassian/wiki/api/v2/pages/1003/{sub}", headers=admin_h)
+            assert (rb.status_code, rb.json()["errors"][0]["title"]) == (404, blog_title), sub
+            # Admin can read private page 2000; bob gets 404
+            assert (
+                client.get(f"/atlassian/wiki/api/v2/pages/2000/{sub}", headers=admin_h).status_code
+                == 200
+            )
+            denied_title = (
+                "Content with id: 2000 and type: page not found" if sub == "labels" else "Not Found"
+            )
+            rd = client.get(f"/atlassian/wiki/api/v2/pages/2000/{sub}", headers=bob_h)
+            assert (rd.status_code, rd.json()["errors"][0]["title"]) == (404, denied_title), sub

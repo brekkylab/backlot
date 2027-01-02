@@ -2095,9 +2095,18 @@ _OBJECT_TYPE_ROWS = [
     ("/crm/v3/objects/contacts/abc", 404, _not_looked_up("abc", "numeric")),
     ("/crm/v3/objects/contacts/nope%2Fx", 404, _not_looked_up("nope/x", "numeric")),
     ("/crm/v3/objects/contacts/nope%2fx", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2Fx/", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F/", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/%2F/", 404, _not_looked_up("/", "numeric")),
     ("/crm/v3/objects/contacts/nope/x", 404, {"detail": "Not Found"}),
     (
         "/crm/v4/objects/contacts/nope%2Fx/associations/companies",
+        404,
+        _not_looked_up("nope/x", "numeric"),
+    ),
+    (
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies/",
         404,
         _not_looked_up("nope/x", "numeric"),
     ),
@@ -2159,6 +2168,7 @@ def test_hubspot_object_types_resolve_as_real_resolves_them(client, admin_h, ava
             answered[path] = (r.status_code, list(_body(r).items()), control != _EMPTY)
             expected[path] = (status, list(control.items()), True)
         else:
+            want = json.loads(json.dumps(want).replace("{ava}", ava))
             answered[path] = (r.status_code, list(_body(r).items()))
             expected[path] = (status, list(want.items()))
     assert answered == expected

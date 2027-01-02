@@ -16085,12 +16085,25 @@ _WEB_APP = 'text/html; charset="utf-8"'
         ("/atlassian/wiki/HOME", False, 200, _WEB_APP, None, None),
         ("/atlassian/wiki/home/", False, 200, _WEB_APP, None, None),
         ("/atlassian/wiki/search", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/Home", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/hOmE/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/SEARCH", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/homex", False, 404, _PAGE, None, None),
+        ("/atlassian/wiki/search/x", False, 404, _PAGE, None, None),
         (
             "/atlassian/wiki",
             True,
             302,
             None,
-            "{site}/login?application=confluence&dest-url=%2Fwiki",
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki?b=1",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F%3Fb%3D1",
             None,
         ),
         (
@@ -16718,12 +16731,12 @@ _FRONT_DOOR_ROWS = [
         ("GET", path, 200, None, 'text/html; charset="utf-8"')
         for path in (
             *("/wiki?b=[x", "/wiki/?b=[x", "/wiki/home?b=[x", "/wiki/HOME?b=[x"),
-            *("/wiki/home/?b=[x", "/wiki/search?b=[x"),
+            *("/wiki/home/?b=[x", "/wiki/search?b=[x", "/wiki/Search?b=[x"),
         )
     ],
     *[
         ("GET", path, 404, None, "text/html;charset=UTF-8")
-        for path in ("/wiki/Search?b=[x", "/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x")
+        for path in ("/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x")
     ],
     *[
         ("GET", path, 200, None, 'text/html; charset="utf-8"')

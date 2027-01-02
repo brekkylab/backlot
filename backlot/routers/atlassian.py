@@ -11810,7 +11810,7 @@ _CONFLUENCE_WEB_PAGE = (
 
 def _confluence_web_app_page(request: Request, vendor_path: str) -> Response | None:
     """The Confluence web app's page where real serves it to a `GET` under `/wiki/spaces/` or at
-    one of its own paths, or None where it does not.
+    one of ``errors.atlassian.WEB_APP_PAGES``, or None where it does not.
 
     Measured on Confluence Cloud on 2026-10-13: with a credential `spaces/NOSUCH` and
     `spaces/MFS/overview` answered 200 on `text/html; charset="utf-8"` with the same page shell,
@@ -11822,11 +11822,8 @@ def _confluence_web_app_page(request: Request, vendor_path: str) -> Response | N
     login redirect.
     """
     spaces = vendor_path.startswith("/wiki/spaces/")
-    if request.method != "GET" or not (
-        spaces
-        or vendor_path
-        in ("/wiki", "/wiki/", "/wiki/home", "/wiki/HOME", "/wiki/home/", "/wiki/search")
-    ):
+    page = f"{errors_atlassian.PREFIX}{vendor_path}".lower().removesuffix("/")
+    if request.method != "GET" or not (spaces or page in errors_atlassian.WEB_APP_PAGES):
         return None
     # as sent, where an encoded slash can still be told from a decoded one
     sent = _vendor_path(_echoed_path(request)).lower()
@@ -11941,11 +11938,12 @@ async def unmatched_path(request: Request, rest: str) -> Response:
             # the web app, not an API: a caller with no credential is sent to log in (`/wiki/nope`,
             # measured 2026-09-30; with a credential it is the page below), `dest-url` quoting the
             # path as `null for uri:` spells it and the query as sent (`/wiki/nope%3Fx?a=1` gives
-            # `%2Fwiki%2Fnope%253Fx%3Fa%3D1`, 2026-10-17)
+            # `%2Fwiki%2Fnope%253Fx%3Fa%3D1`, 2026-10-17), and `/wiki` as `/wiki/` (2027-01-02 UTC)
             query = request.scope.get("query_string", b"").decode("latin-1")
-            asked = quote(
-                f"{_vendor_path(_echoed_path(request))}{'?' + query if query else ''}", safe=""
-            )
+            page = _vendor_path(_echoed_path(request))
+            if page == "/wiki":
+                page = "/wiki/"
+            asked = quote(f"{page}{'?' + query if query else ''}", safe="")
             return Response(
                 status_code=302,
                 headers={

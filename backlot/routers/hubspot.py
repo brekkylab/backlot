@@ -608,8 +608,9 @@ def record_id_path_as_sent(raw_path: bytes) -> str | None:
     """The routed path for a HubSpot record id holding an escaped slash, or None for any other
     path. A `%2F` in the record id stays in it while a bare `/` still splits the path, so the
     record route captures the whole id; the handler decodes the escapes once
-    (:func:`record_id_from_path`)."""
-    sent = raw_path.decode("latin-1")
+    (:func:`record_id_from_path`). The bare slashes at the end of the path are dropped, as they are
+    from every other HubSpot path: on 2027-01-02 (UTC) `nope%2Fx/` was the 404 naming `nope/x`."""
+    sent = raw_path.decode("latin-1").rstrip("/")
     parts = sent.split("/")
     if len(parts) == 7 and parts[1:5] == ["hubspot", "crm", "v3", "objects"]:
         record = 6

@@ -4394,7 +4394,7 @@ def _space_homepage(request: Request, conn, row, expand: str) -> dict:
     `title`, `macroRenderedOutput`, `extensions`, an `_expandable` of fifteen names, and `_links` of
     `self`, `tinyui`, `editui`, `webui` and `edituiv2`, its `webui` the space's overview and its
     `editui` and `edituiv2` the page's `edit-v2` path. Real's `extensions` held a `position` on both
-    spaces, which a corpus does not give, so it is empty here.
+    spaces (`_confluence_position`).
     """
     page = _confluence_page(conn, request, row, expand)
     out = {
@@ -4419,7 +4419,7 @@ def _space_homepage(request: Request, conn, row, expand: str) -> dict:
     for member in ("body", "metadata"):
         if member in page:
             out[member] = page[member]
-    out["extensions"] = {}
+    out["extensions"] = page["extensions"]
     if "restrictions" in page:
         out["restrictions"] = page["restrictions"]
     out["_expandable"] = page["_expandable"]
@@ -5193,7 +5193,7 @@ def _v2_page_row(
     if single:
         links["base"] = f"{_site(request)}/wiki"
     # Key order measured on Confluence Cloud, 2026-12-28. Only a live doc had a `subtype` there, and
-    # each page a number for `position`, which a corpus does not give.
+    # each page a number for `position`, the one v1's `extensions.position` gave on 2026-10-31.
     return {
         "authorId": author_id,
         "parentType": "page" if parent_id is not None else None,
@@ -5209,7 +5209,7 @@ def _v2_page_row(
             "createdAt": synth.rfc3339_millis(updated),
             "ncsStepVersion": None,
         },
-        "position": None,
+        "position": _confluence_position(conn, request, row),
         "id": str(cid),
         "spaceId": str(store.atlassian_container_id(conn, "confluence", row["space"])),
         "body": body,
@@ -6502,7 +6502,12 @@ def _confluence_comment(conn, request: Request, page, comment, expand: str) -> d
         }
         unexpanded = [name for name in _CONFLUENCE_BODY_REPRESENTATIONS if name not in body]
         row["body"] = {**body, "_expandable": dict.fromkeys(unexpanded, "")}
-    row["extensions"] = {"location": _CONFLUENCE_COMMENT_LOCATION}
+    # Confluence Cloud, 2026-10-23: these are present even without an expand term.
+    row["macroRenderedOutput"] = {}
+    row["extensions"] = {
+        "location": _CONFLUENCE_COMMENT_LOCATION,
+        "_expandable": {"resolution": ""},
+    }
     served = row.keys() & {"space", "version", "container", "body"}
     key = synth.confluence_space_key(page["space"])
     listed = _confluence_expandable(cid, f"/rest/api/content/{page['id']}", key, len(served))
@@ -7335,6 +7340,19 @@ def _confluence_expandable(cid, container: str, key: str, served: int) -> dict:
     return {name: links.get(name, "") for name in order}
 
 
+def _confluence_position(conn, request: Request, row) -> int:
+    """Cloud returned increasing positions among siblings on 2026-10-31. A corpus has only
+    creation times, so number visible siblings from zero, breaking ties by served id."""
+    positions = getattr(request.state, "confluence_positions", None)
+    if positions is None:
+        positions = request.state.confluence_positions = {}
+    if row["id"] not in positions:
+        ids = auth.visible_ids(request, auth.atlassian_caller(request))
+        siblings = store.confluence_sibling_ids(conn, row["space"], row["parent_id"], ids)
+        positions.update({cid: index for index, cid in enumerate(siblings)})
+    return positions[row["id"]]
+
+
 def _confluence_page(
     conn, request: Request, row, expand: str, search: bool = False, single: bool = False
 ) -> dict:
@@ -7789,8 +7807,8 @@ def _confluence_page(
     # (UTC), on ancestors that are a space's home page and on two that are not, in
     # `content/{id}?expand=ancestors`, and on a home page in `restriction/byOperation`
     # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
-    # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
-    # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
+    # (`content.ancestors`). Real's `extensions` held the page's `position`, served here on an
+    # ancestor the caller can read, and `tinyui` and `webui` take the forms a content read has here.
     #
     # What an item names past `ancestors.` is expanded on each ancestor: the eleven names below in
     # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's own
@@ -7813,7 +7831,7 @@ def _confluence_page(
         )
         named = {item.partition(".")[0] for item in past_ancestors}
         unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
-        readable = auth.visible_ids(request, auth.atlassian_caller(request)) if named else None
+        readable = auth.visible_ids(request, auth.atlassian_caller(request))
         ancestors, pid = [], row["parent_id"]
         while pid:
             prow = store.get_document(conn, "confluence", pid)
@@ -7825,7 +7843,8 @@ def _confluence_page(
                 prow["created_ts"] if prow["created_ts"] is not None else synth.epoch(str(pcid))
             )
             own: dict = {}
-            if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
+            shown = store.get_document(conn, "confluence", pid, visible_ids=readable) is not None
+            if named and shown:
                 own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
                 for name in unserved:
                     own["_expandable"].pop(name)
@@ -7844,7 +7863,9 @@ def _confluence_page(
                     **members(after_title),
                     "macroRenderedOutput": {},
                     **members(("body", "metadata")),
-                    "extensions": {},
+                    "extensions": {"position": _confluence_position(conn, request, prow)}
+                    if shown and ptype == "page"
+                    else {},
                     **members(("restrictions",)),
                     "_expandable": own.get("_expandable")
                     or _confluence_expandable(pcid, f"/rest/api/space/{key}", key, 0),
@@ -7931,6 +7952,9 @@ def _confluence_page(
     for name in ("operations", "childTypes", "restrictions"):
         if extra[name]:
             expandable.pop(name)
+    if not search and ctype == "page":
+        page["macroRenderedOutput"] = {}
+        page["extensions"] = {"position": _confluence_position(conn, request, row)}
     # Real serves what an `expand` names in this order, the same with all eight named in two
     # orders, measured on Confluence Cloud on 2026-11-19, and with twelve named in two orders on
     # 2026-12-13. A search row whose `expand` names anything under `content.` carries
@@ -7952,6 +7976,7 @@ def _confluence_page(
             "macroRenderedOutput",
             "body",
             "metadata",
+            "extensions",
             "restrictions",
         ):
             if name in page:

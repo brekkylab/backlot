@@ -2012,11 +2012,15 @@ def list_hubspot_objects(
         sql += f" AND {frag}"
         params += fparams
     sql += " AND archived IS NOT NULL" if archived else " AND archived IS NULL"
-    if after_id:
-        sql += " AND CAST(id AS INTEGER) < CAST(? AS INTEGER)" if archived else " AND id > ?"
+    if after_id is not None:
+        sql += (
+            " AND CAST(id AS INTEGER) < CAST(? AS INTEGER)"
+            if archived
+            else " AND CAST(id AS INTEGER) > CAST(? AS INTEGER)"
+        )
         params.append(after_id)
     clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
-    order = "CAST(id AS INTEGER) DESC" if archived else "id"
+    order = "CAST(id AS INTEGER) DESC" if archived else "CAST(id AS INTEGER), id"
     sql += clause + f" ORDER BY {order} LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
@@ -2781,11 +2785,11 @@ def hubspot_associations(
         f"AND to_type IN ({','.join('?' * len(types))})"
     )
     params: list = [from_id, *types]
-    if after_to_id:
-        sql += " AND to_id > ?"
+    if after_to_id is not None:
+        sql += " AND CAST(to_id AS INTEGER) > CAST(? AS INTEGER)"
         params.append(after_to_id)
     clause, cparams = _acl_clause("hubspot", "hubspot_associations", visible_ids, cols=("to_id",))
-    sql += clause + " ORDER BY to_id LIMIT ?"
+    sql += clause + " ORDER BY CAST(to_id AS INTEGER), to_id LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
 

@@ -516,10 +516,38 @@ def hubspot_record_id(seed: str) -> str:
     return str(HUBSPOT_ID_MIN + hnum(seed, 0, 10) % HUBSPOT_ID_RANGE)
 
 
+# HubSpot's own standard association type ids, by ordered type pair
+# (api.hubapi.com, 2026-09-30; see backlot.routers.hubspot.list_associations). A pair outside these
+# has no measured standard id and falls back to a direction-sensitive hash.
+HUBSPOT_ASSOC_TYPE_IDS = {
+    ("contacts", "companies"): 1,
+    ("companies", "contacts"): 2,
+    ("deals", "companies"): 5,
+    ("companies", "deals"): 6,
+    ("tickets", "companies"): 26,
+    ("companies", "tickets"): 25,
+    ("contacts", "deals"): 4,
+    ("deals", "contacts"): 3,
+    ("contacts", "tickets"): 15,
+    ("tickets", "contacts"): 16,
+    ("contacts", "notes"): 201,
+    ("notes", "contacts"): 202,
+    ("companies", "notes"): 189,
+    ("notes", "companies"): 190,
+    ("deals", "notes"): 213,
+    ("notes", "deals"): 214,
+    ("contacts", "tasks"): 203,
+    ("tasks", "contacts"): 204,
+}
+
+
 def hubspot_assoc_type_id(from_type: str, to_type: str) -> int:
     """Association type id for one direction of a type pair. Real HubSpot uses well-known ids per
-    direction (contact->company is not company->contact), so this is direction-sensitive too —
-    derived from the ordered pair rather than being a shared constant."""
+    direction (contact->company is 1, company->contact is 2); these measured standard ids are served
+    directly, and only an unmeasured pair falls back to a direction-sensitive hash."""
+    known = HUBSPOT_ASSOC_TYPE_IDS.get((from_type, to_type))
+    if known is not None:
+        return known
     return hnum(f"{from_type}>{to_type}", 0, 6) % 900 + 1
 
 

@@ -496,3 +496,77 @@ def test_hubspot_search_after_is_an_offset(client, admin_h):
             assert r.status_code == 400
             answered.append((body, j["message"], j.get("category")))
     assert answered == rows
+
+
+def test_hubspot_search_refuses_an_incomplete_filter(client, admin_h):
+    """A filter without a member its operator needs, or with a `value` where it takes none, is
+    refused at its closing brace (`_incomplete_filter` in `backlot.routers.hubspot`), and an empty
+    `values` with no column. A filter with what its operator needs is served."""
+    one = '{"filterGroups":[{"filters":[{%s}]}]}'
+    email = one % '"propertyName":"email","operator":%s'
+    by_index = '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": %d}]}]}'
+    at = "Invalid input JSON on line 1, column "
+    unset = "Some required fields were not set: "
+    array = "Cannot deserialize value of type  from Array value (token `JsonToken.START_ARRAY`)"
+    token = "Non-standard token 'NaN': enable `JsonReadFeature.ALLOW_NON_NUMERIC_NUMBERS` to allow"
+    takes_a_value = [(0, "EQ"), (1, "NEQ"), (2, "LT"), (3, "LTE"), (4, "GT"), (5, "GTE")]
+    takes_a_value += [(11, "CONTAINS_TOKEN"), (12, "NOT_CONTAINS_TOKEN")]
+    rows = [
+        (one % '"propertyName":"email","value":"x"', f"{at}65. {unset}[operator]"),
+        (one % '"operator":"EQ","value":"x"', f"{at}58. {unset}[propertyName]"),
+        (email % 'null,"value":"x"', f"{at}81. {unset}[operator]"),
+        (one % '"propertyName":null,"operator":"EQ","value":"x"', f"{at}78. {unset}[propertyName]"),
+        (email % '"EQ"', f"{at}69: operator EQ requires a value"),
+        (email % '"EQ","values":["x"]', f"{at}84: operator EQ requires a value"),
+        (email % '"EQ","value":null', f"{at}82: operator EQ requires a value"),
+        (email % '"IN","value":"ava@acme-health"', f"{at}95: operator IN requires values"),
+        (email % '"IN","values":[]', "filters are invalid"),
+        (email % '"BETWEEN","value":"aaaaaa"', f"{at}91: operator BETWEEN requires a highValue"),
+        (
+            email % '"HAS_PROPERTY","value":"true"',
+            f"{at}94: operator HAS_PROPERTY requires no value",
+        ),
+        (by_index % 6, f"{at}71: Error validating request."),
+        (by_index % 7, f"{at}71: operator IN requires values"),
+        (by_index % 8, f"{at}71: operator NOT_IN requires values"),
+        *(
+            (by_index % i, f"{at}{71 if i < 10 else 72}: operator {name} requires a value")
+            for i, name in takes_a_value
+        ),
+        # not measured: the first refusal in body order is the one named, as for 101 `values`
+        (email % '"EQ"},{"operator":"BOGUS"', f"{at}69: operator EQ requires a value"),
+        ((email % '"EQ"')[:-1] + ',"filterGroups":[]}', f"{at}69: operator EQ requires a value"),
+        (email % '"IN","value":[]', f"{at}78: {array}"),
+        (email % '"EQ","x":NaN', f"{at}77: {token}"),
+        # not measured: members
+        (one % "", f"{at}31. {unset}[propertyName, operator]"),
+        (email % '"BETWEEN","highValue":"x"', f"{at}90: operator BETWEEN requires a value"),
+        (
+            email % '"NOT_HAS_PROPERTY","value":"x"',
+            f"{at}95: operator NOT_HAS_PROPERTY requires no value",
+        ),
+        (email % '"HAS_PROPERTY","value":""', f"{at}90: operator HAS_PROPERTY requires no value"),
+        (email % '"IN","values":null', f"{at}83: operator IN requires values"),
+        (
+            email % '"BETWEEN","value":"a","highValue":null',
+            f"{at}103: operator BETWEEN requires a highValue",
+        ),
+        (email % '"NOT_IN","values":[]', "filters are invalid"),
+        # served
+        *((email % f'"{name}","value":"x"', None) for _, name in takes_a_value),
+        (email % '"IN","values":["x"]', None),
+        (email % '"NOT_IN","values":["x"]', None),
+        (email % '"BETWEEN","value":"a","highValue":"x"', None),
+        (email % '"HAS_PROPERTY"', None),
+        (email % '"HAS_PROPERTY","values":null', None),
+        (email % '"NOT_HAS_PROPERTY"', None),
+    ]
+    answered = []
+    for body, _ in rows:
+        r = client.post("/hubspot/crm/v3/objects/contacts/search", headers=admin_h, content=body)
+        j = r.json()
+        assert r.status_code == (400 if "message" in j else 200)
+        # only the token's 400 has no category
+        assert ("category" in j) == ("message" in j and token not in j["message"])
+        answered.append((body, j.get("message")))
+    assert answered == rows

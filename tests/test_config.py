@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from backlot.config import Settings, get_settings
+from backlot.config import Settings, get_settings, load_yaml_mapping
 from tests._helpers import settings_put_back
 
 
@@ -25,6 +25,21 @@ def test_shared_settings_carry_no_dataset_specific_knobs():
 def test_env_var_still_wins(tmp_path, monkeypatch):
     monkeypatch.setenv("BACKLOT_DATA_DIR", str(tmp_path / "elsewhere"))
     assert Settings(_env_file=None).data_dir == tmp_path / "elsewhere"
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        ("not-a-mapping\n", "YAML root must be a mapping"),
+        ("- one\n- two\n", "YAML root must be a mapping"),
+        ("users: [\n", "invalid YAML"),
+    ],
+)
+def test_yaml_config_must_be_a_mapping(text, reason, tmp_path):
+    path = tmp_path / "tokens.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match=reason):
+        load_yaml_mapping(path)
 
 
 @pytest.mark.parametrize(

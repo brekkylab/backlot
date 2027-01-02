@@ -14,9 +14,8 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
 from backlot import store, synth
+from backlot.config import load_yaml_mapping
 
 
 @dataclass(frozen=True)
@@ -64,7 +63,7 @@ class Acl:
     def load(cls, tokens_path: Path, admin_token: str, org_name: str) -> "Acl":
         token_to_email: dict[str, str] = {}
         if tokens_path.exists():
-            data = yaml.safe_load(tokens_path.read_text(encoding="utf-8")) or {}
+            data = load_yaml_mapping(tokens_path)
             for entry in data.get("users", []):
                 if entry.get("token") and entry.get("email"):
                     token_to_email[entry["token"]] = entry["email"]
